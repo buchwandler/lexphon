@@ -7,7 +7,7 @@ class CatalogError(LexphonError):
 
 
 class DataDownloadError(LexphonError):
-    """A catalog-referenced manifest or asset could not be retrieved."""
+    """A catalog-referenced manifest, asset, or sidecar could not be retrieved."""
 
     def __init__(
         self,

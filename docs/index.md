@@ -17,6 +17,7 @@ ARCHITECTURE
 KOKOROG2P_INTEGRATION
 MIGRATING_0_2
 changelog
+PRONUNCIATION_PROVENANCE
 ```
 
 See the [README](https://github.com/buchwandler/lexphon) for the complete installation instructions, API reference, CLI examples, and data-source boundaries.

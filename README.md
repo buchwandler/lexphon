@@ -59,6 +59,9 @@ lexphon data install th:lexhint-native
 Applications that intentionally need an older `*:gold` application-specific asset should select it explicitly through their downstream integration.
 
 Use `--catalog PATH_OR_URL` and `--data-home PATH` for a local release or alternate store. Installation downloads the manifest first, verifies manifest and asset hashes and sizes, checks catalog and manifest identity, opens the G2Lex asset, and atomically activates a complete version. A copied, pre-populated store eliminates Lexphon catalog and lexicon downloads during runtime. Optional providers have separate provisioning requirements.
+
+For `pronunciation-provenance`, Lexphon consumes the released g2lex-data schema-1 `jsonl+gzip` sidecar, referenced by catalog and manifest descriptors and bound to the exact asset. A missing descriptor remains compatible and reports unavailable; an advertised sidecar is required and verified before activation. Sidecar downloads happen only during explicit installation, never during ordinary lookup. The integration was verified against producer release `data-2026.12.20` (g2lex-data 0.1.0, G2Lex 0.1.10).
+See [pronunciation provenance diagnostics](docs/PRONUNCIATION_PROVENANCE.md) for the opt-in Python API, CLI options, status semantics, lifecycle, actual producer-fixture verification, and measured overhead.
 The production German assets are `de-de:gold`, `de-de:crane`, `de-de:espeak`, and `de-de:olaph`. English CMUdict is available as the explicit ARPABET alternative `en-us:cmudict`. LexHint logical IDs use `:lexhint` for the preferred/default asset and `:lexhint-native` for an explicit native-Wiktionary alternative. Native-only languages such as Thai use only the native suffix; English's `en-us:lexhint` and `en-gb:lexhint` use native English Wiktionary.
 
 Lexphon's generic Python `Phonemizer` still returns normalized IPA only. The CLI also provides an encoding-agnostic inspection path for diagnostics:
@@ -91,6 +94,16 @@ The CLI lookup command inspects one installed entry without normalizing it:
 ```bash
 lexphon lookup --language en-US --lexicon en-us:lexhint life
 ```
+
+For opt-in sidecar diagnostics, add `--provenance`. Repeat `--lexicon` to state layer priority; this option verifies local metadata and remains offline:
+
+```bash
+lexphon lookup --language en-US \
+  --lexicon en-us:gold-expanded --lexicon en-us:lexhint \
+  --tag NOUN --provenance --json Read
+```
+
+See [the provenance guide](docs/PRONUNCIATION_PROVENANCE.md) for the Python API and status semantics.
 
 For an explicitly selected opaque application-specific asset, CLI display preserves the stored strings and identifies the output encoding:
 

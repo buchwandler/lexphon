@@ -4,7 +4,7 @@ import json
 import os
 import re
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -57,6 +57,90 @@ def _validate_reference(value: object, label: str, *, require_size: bool) -> dic
     return value
 
 
+_PROVENANCE_SIDECAR_KIND = "pronunciation-provenance"
+_PROVENANCE_SIDECAR_FORMAT = "jsonl+gzip"
+_PROVENANCE_SIDECAR_SCHEMA = 1
+
+
+def _validate_provenance_sidecar(
+    value: object,
+    *,
+    label: str,
+    identifier: str,
+    asset: dict[str, Any],
+    require_url: bool,
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise CatalogError(f"{label} must be an object")
+    if value.get("kind") != _PROVENANCE_SIDECAR_KIND:
+        raise CatalogError(f"{label}.kind must be {_PROVENANCE_SIDECAR_KIND!r}")
+    schema = value.get("schema_version")
+    if (
+        not isinstance(schema, int)
+        or isinstance(schema, bool)
+        or schema != _PROVENANCE_SIDECAR_SCHEMA
+    ):
+        raise CatalogError(f"unsupported {label} schema_version: {schema!r}")
+    if value.get("format") != _PROVENANCE_SIDECAR_FORMAT:
+        raise CatalogError(f"unsupported {label} format: {value.get('format')!r}")
+    if require_url:
+        _validate_reference(value, label, require_size=True)
+    else:
+        _require_text(value, "name", label)
+        _require_hash(value.get("sha256"), f"{label}.sha256")
+        _require_size(value.get("size"), f"{label}.size")
+    name = _require_text(value, "name", label)
+    if Path(name).name != name or name in {".", ".."}:
+        raise CatalogError(f"{label}.name must be a plain filename")
+    path = value.get("path")
+    if path is not None and path != name:
+        raise CatalogError(f"{label}.path must match its name")
+    if value.get("asset_id") != identifier:
+        raise CatalogError(f"{label} asset_id does not match artifact {identifier}")
+    if value.get("asset_name") != asset.get("name"):
+        raise CatalogError(f"{label} asset_name does not match artifact {identifier}")
+    if value.get("asset_sha256") != asset.get("sha256"):
+        raise CatalogError(f"{label} asset_sha256 does not match artifact {identifier}")
+    for key in (
+        "record_count",
+        "pronunciation_coverage_count",
+        "inventory_key_count",
+        "legacy_only_key_count",
+        "legacy_only_asset_key_count",
+    ):
+        count = value.get(key)
+        if count is not None and (
+            not isinstance(count, int) or isinstance(count, bool) or count < 0
+        ):
+            raise CatalogError(f"{label}.{key} must be a non-negative integer")
+    return value
+
+
+def _validate_sidecars(
+    value: object,
+    *,
+    identifier: str,
+    asset: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise CatalogError(f"artifact {identifier} sidecars must be an object")
+    sidecars: dict[str, dict[str, Any]] = {}
+    for kind, descriptor in value.items():
+        if not isinstance(kind, str) or not isinstance(descriptor, dict):
+            raise CatalogError(f"artifact {identifier} has an invalid sidecar descriptor")
+        if kind == _PROVENANCE_SIDECAR_KIND:
+            sidecars[kind] = _validate_provenance_sidecar(
+                descriptor,
+                label=f"artifact {identifier} sidecar {kind}",
+                identifier=identifier,
+                asset=asset,
+                require_url=True,
+            )
+    return sidecars
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogArtifact:
     id: str
@@ -70,6 +154,7 @@ class CatalogArtifact:
     manifest: dict[str, Any]
     asset: dict[str, Any]
     source: dict[str, Any]
+    sidecars: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> CatalogArtifact:
@@ -105,6 +190,7 @@ class CatalogArtifact:
         source = value.get("source", {})
         if not isinstance(source, dict):
             raise CatalogError(f"artifact {identifier} source must be an object")
+        sidecars = _validate_sidecars(value.get("sidecars"), identifier=identifier, asset=asset)
         return cls(
             id=identifier,
             language=language,
@@ -117,6 +203,7 @@ class CatalogArtifact:
             manifest=manifest,
             asset=asset,
             source=source,
+            sidecars=sidecars,
         )
 
 

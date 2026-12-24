@@ -13,9 +13,11 @@ from .errors import DataDownloadError, LexphonError, UnsupportedAlphabetError
 from .inspection import (
     LexiconEntryInspection,
     OpaqueDisplayResolver,
+    ProvenanceInspection,
     RawPhonemizationResult,
     RawPronunciationToken,
     inspect_entry,
+    inspect_provenance,
 )
 from .layers import ensure_normalizable_encoding, open_installed_pronunciation_layer
 from .profiles import ProfileRegistry
@@ -269,13 +271,19 @@ def _build_lookup_parser(*, prog: str) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lexicon",
+        action="append",
         required=True,
         metavar="ID",
-        help="installed pronunciation lexicon ID",
+        help="installed lexicon ID; repeat to define lookup precedence",
     )
     parser.add_argument(
         "--tag",
         help="selector tag to resolve while displaying every stored tag",
+    )
+    parser.add_argument(
+        "--provenance",
+        action="store_true",
+        help="verify and inspect exact selected pronunciation provenance",
     )
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--data-home", metavar="PATH")
@@ -304,6 +312,32 @@ def _lookup_payload(entry: LexiconEntryInspection) -> dict[str, object]:
             for item in entry.stored
         ],
         "selected": list(entry.selected_values),
+    }
+
+
+def _provenance_payload(inspection: ProvenanceInspection) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "query": inspection.query,
+        "language": inspection.language,
+        "lexicon_id": inspection.lexicon_id,
+        "matched_key": inspection.matched_key,
+        "source_encoding": inspection.source_encoding,
+        "requested_tag": inspection.requested_tag,
+        "selected_tag": inspection.selected_tag,
+        "selected_via": inspection.selected_via,
+        "variants": [
+            {
+                "variant_index": variant.variant_index,
+                "stored_pronunciation": variant.stored_pronunciation,
+                "selector_tag": variant.selector_tag,
+                "status": variant.status,
+                "provenance_status": variant.provenance_status,
+                "runtime_pronunciation": variant.runtime_pronunciation,
+                "record": variant.record,
+            }
+            for variant in inspection.variants
+        ],
     }
 
 
@@ -355,23 +389,66 @@ def _print_lookup_entry(entry: LexiconEntryInspection) -> None:
         print("  -")
 
 
+def _print_lookup_provenance(inspection: ProvenanceInspection) -> None:
+    print()
+    print("provenance:")
+    print(f"  winning_lexicon: {inspection.lexicon_id}")
+    print(f"  matched_key:     {inspection.matched_key}")
+    print(f"  selected_tag:    {inspection.selected_tag or '-'}")
+    print(f"  selected_via:    {inspection.selected_via}")
+    for variant in inspection.variants:
+        print(f"  variant[{variant.variant_index}]: {variant.status}")
+        print(f"    stored_pronunciation: {variant.stored_pronunciation}")
+        print(f"    provenance_status:    {variant.provenance_status or '-'}")
+        print("    runtime_pronunciation: <not transformed>")
+        if variant.record is not None:
+            record = json.dumps(variant.record, ensure_ascii=False, sort_keys=True)
+            print(f"    record: {record}")
+
+
 def _lookup_main(argv: list[str]) -> int:
     parser = _build_lookup_parser(prog="lexphon lookup")
     args = parser.parse_args(argv)
+    store = DataStore(args.data_home)
+    provenance: ProvenanceInspection | None = None
+    if args.provenance:
+        provenance = inspect_provenance(
+            args.word,
+            language=args.language,
+            lexicons=args.lexicon,
+            tag=args.tag,
+            store=store,
+        )
+        if provenance is None:
+            print(
+                f"lexphon: {args.word!r} was not found in {', '.join(args.lexicon)}",
+                file=sys.stderr,
+            )
+            return 1
+        lexicon_id = provenance.lexicon_id
+    else:
+        if len(args.lexicon) != 1:
+            parser.error("repeat --lexicon only with --provenance")
+        lexicon_id = args.lexicon[0]
     entry = inspect_entry(
         args.word,
         language=args.language,
-        lexicon_id=args.lexicon,
+        lexicon_id=lexicon_id,
         tag=args.tag,
-        store=DataStore(args.data_home),
+        store=store,
     )
     if entry is None:
-        print(f"lexphon: {args.word!r} was not found in {args.lexicon}", file=sys.stderr)
+        print(f"lexphon: {args.word!r} was not found in {lexicon_id}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps(_lookup_payload(entry), ensure_ascii=False))
+        payload = _lookup_payload(entry)
+        if provenance is not None:
+            payload["provenance"] = _provenance_payload(provenance)
+        print(json.dumps(payload, ensure_ascii=False))
     else:
         _print_lookup_entry(entry)
+        if provenance is not None:
+            _print_lookup_provenance(provenance)
     return 0
 
 

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import g2lex
 
-from .errors import UnknownWordError
+from .errors import DataIntegrityError, UnknownWordError
 from .layers import OpenedLexiconLayer, open_installed_pronunciation_layer
 from .profiles import LanguageProfile, ProfileRegistry
+from .provenance import iter_provenance_rows
 from .store import DataStore
 from .tokenizer import tokenize
 
@@ -53,6 +54,33 @@ class LexiconEntryInspection:
     @property
     def available_tags(self) -> tuple[str, ...]:
         return tuple(item.tag for item in self.stored if item.tag is not None)
+
+
+ProvenanceStatus = Literal["available", "unavailable", "unrecorded", "ambiguous"]
+
+
+@dataclass(frozen=True, slots=True)
+class PronunciationProvenanceVariant:
+    variant_index: int
+    stored_pronunciation: str
+    selector_tag: str | None
+    status: ProvenanceStatus
+    provenance_status: str | None = None
+    record: dict[str, Any] | None = None
+    runtime_pronunciation: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProvenanceInspection:
+    query: str
+    language: str
+    lexicon_id: str
+    matched_key: str
+    source_encoding: str
+    requested_tag: str | None
+    selected_tag: str | None
+    selected_via: SelectionMode
+    variants: tuple[PronunciationProvenanceVariant, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +266,108 @@ def inspect_entry(
             )
     finally:
         layer.lexicon.close()
+    return None
+
+
+def inspect_provenance(
+    word: str,
+    *,
+    language: str,
+    lexicons: Sequence[str],
+    tag: str | None = None,
+    store: DataStore | None = None,
+    profiles: ProfileRegistry | None = None,
+) -> ProvenanceInspection | None:
+    """Inspect provenance for the actual winning stored pronunciation occurrences."""
+    store = store if store is not None else DataStore()
+    profile = (profiles or ProfileRegistry()).resolve(language)
+    layers: list[OpenedLexiconLayer] = []
+    try:
+        for identifier in lexicons:
+            layers.append(open_installed_pronunciation_layer(store, profile.language, identifier))
+        for layer in layers:
+            for candidate in profile.candidates(word):
+                value = layer.lexicon.get(candidate, None)
+                if value is None:
+                    continue
+                inspected = inspect_value(value, tag=tag)
+                if not inspected.selected_values:
+                    continue
+                if not store._verify_for_provenance_inspection(layer.identifier):
+                    raise DataIntegrityError(
+                        f"installed lexicon or provenance metadata failed verification: {layer.identifier}"
+                    )
+                sidecar = store.provenance_sidecar(layer.identifier)
+                selector = inspected.selected_tag or "DEFAULT"
+                records: dict[str, list[dict[str, Any]]] = {}
+                if sidecar is not None:
+                    sidecar_path, _descriptor = sidecar
+                    for row in iter_provenance_rows(sidecar_path, asset_key=candidate):
+                        for output in row.get("output_pronunciations", []):
+                            if not isinstance(output, dict):
+                                continue
+                            pronunciation = output.get("kokoro_v1")
+                            variants = output.get("asset_variants")
+                            if not isinstance(pronunciation, str) or not isinstance(variants, list):
+                                continue
+                            if any(
+                                isinstance(variant, dict)
+                                and variant.get("asset_key") == candidate
+                                and isinstance(variant.get("selectors"), list)
+                                and selector in variant["selectors"]
+                                for variant in variants
+                            ):
+                                records.setdefault(pronunciation, []).append(
+                                    {"inventory_record": row, "output_pronunciation": output}
+                                )
+                value_counts = {
+                    pronunciation: inspected.selected_values.count(pronunciation)
+                    for pronunciation in set(inspected.selected_values)
+                }
+                variants = []
+                for index, pronunciation in enumerate(inspected.selected_values):
+                    provenance_status: str | None = None
+                    matches = records.get(pronunciation, [])
+                    if sidecar is None:
+                        status: ProvenanceStatus = "unavailable"
+                        record = None
+                    elif not matches:
+                        status = "unrecorded"
+                        record = None
+                    elif value_counts[pronunciation] > 1 or len(matches) > 1:
+                        status = "ambiguous"
+                        record = None
+                    else:
+                        status = "available"
+                        record = matches[0]
+                        output_record = record["output_pronunciation"]
+                        source_status = output_record.get("provenance_status")
+                        if isinstance(source_status, str):
+                            provenance_status = source_status
+                    variants.append(
+                        PronunciationProvenanceVariant(
+                            variant_index=index,
+                            stored_pronunciation=pronunciation,
+                            selector_tag=inspected.selected_tag,
+                            status=status,
+                            provenance_status=provenance_status,
+                            record=record,
+                        )
+                    )
+                return ProvenanceInspection(
+                    query=word,
+                    language=profile.language,
+                    lexicon_id=layer.identifier,
+                    matched_key=candidate,
+                    source_encoding=layer.encoding,
+                    requested_tag=tag,
+                    selected_tag=inspected.selected_tag,
+                    selected_via=inspected.selected_via,
+                    variants=tuple(variants),
+                )
+    finally:
+        for layer in layers:
+            layer.lexicon.close()
     return None
 
 

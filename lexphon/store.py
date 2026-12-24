@@ -14,8 +14,14 @@ from typing import Any
 
 import g2lex
 
-from .catalog import _ID_RE, CatalogArtifact
-from .errors import DataDownloadError, DataIntegrityError, LexiconNotInstalledError
+from .catalog import (
+    _ID_RE,
+    _PROVENANCE_SIDECAR_KIND,
+    CatalogArtifact,
+    _validate_provenance_sidecar,
+)
+from .errors import CatalogError, DataDownloadError, DataIntegrityError, LexiconNotInstalledError
+from .provenance import verify_provenance_sidecar
 
 _DATA_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -156,6 +162,12 @@ class DataStore:
         manifest_name = self._safe_filename(artifact.manifest.get("name"), "manifest")
         asset_path = version_dir / asset_name
         manifest_path = version_dir / manifest_name
+        provenance_descriptor = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        provenance_name = (
+            self._safe_filename(provenance_descriptor.get("name"), "provenance sidecar")
+            if provenance_descriptor is not None
+            else None
+        )
         index = self._read_index()
         existing = index["artifacts"].get(artifact.id)
         if isinstance(existing, dict) and existing.get("data_version") == data_version:
@@ -210,6 +222,21 @@ class DataStore:
             self._verify_asset(artifact, staged_asset)
             self._verify_manifest_agreement(artifact, manifest)
             self._verify_g2lex(artifact, staged_asset)
+            if provenance_descriptor is not None and provenance_name is not None:
+                staged_provenance = stage / provenance_name
+                _download(
+                    str(provenance_descriptor["url"]),
+                    staged_provenance,
+                    artifact=artifact,
+                    resource="provenance sidecar",
+                )
+                verify_provenance_sidecar(
+                    staged_provenance,
+                    provenance_descriptor,
+                    identifier=artifact.id,
+                    asset_name=asset_name,
+                    asset_sha256=str(artifact.asset["sha256"]),
+                )
             os.replace(stage, version_dir)
             stage = Path()
             self._register(artifact, asset_path, manifest_path)
@@ -301,6 +328,56 @@ class DataStore:
                         f"catalog and manifest {key} disagree for {artifact.id}"
                     )
 
+        self._verify_provenance_sidecar_agreement(artifact, manifest)
+
+    def _verify_provenance_sidecar_agreement(
+        self, artifact: CatalogArtifact, manifest: dict[str, Any]
+    ) -> None:
+        raw_sidecars = manifest.get("sidecars", {})
+        if not isinstance(raw_sidecars, dict) or any(
+            not isinstance(kind, str) or not isinstance(descriptor, dict)
+            for kind, descriptor in raw_sidecars.items()
+        ):
+            raise DataIntegrityError(f"invalid sidecars object for {artifact.id}")
+        manifest_sidecar = raw_sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        catalog_sidecar = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        if manifest_sidecar is None and catalog_sidecar is None:
+            return
+        if manifest_sidecar is None or catalog_sidecar is None:
+            raise DataIntegrityError(
+                f"catalog and manifest provenance sidecars disagree for {artifact.id}"
+            )
+        try:
+            _validate_provenance_sidecar(
+                manifest_sidecar,
+                label=f"manifest sidecar {_PROVENANCE_SIDECAR_KIND}",
+                identifier=artifact.id,
+                asset=artifact.asset,
+                require_url=False,
+            )
+        except CatalogError as exc:
+            raise DataIntegrityError(str(exc)) from exc
+        for key in (
+            "kind",
+            "schema_version",
+            "format",
+            "name",
+            "sha256",
+            "size",
+            "asset_id",
+            "asset_name",
+            "asset_sha256",
+            "record_count",
+            "pronunciation_coverage_count",
+            "inventory_key_count",
+            "legacy_only_key_count",
+            "legacy_only_asset_key_count",
+        ):
+            if manifest_sidecar.get(key) != catalog_sidecar.get(key):
+                raise DataIntegrityError(
+                    f"catalog and manifest provenance sidecar {key} disagree for {artifact.id}"
+                )
+
     def _verify_g2lex(self, artifact: CatalogArtifact, asset_path: Path) -> None:
         try:
             with g2lex.open(asset_path) as lexicon:
@@ -337,6 +414,16 @@ class DataStore:
             self._verify_asset(artifact, asset_path)
             self._verify_manifest_agreement(artifact, manifest)
             self._verify_g2lex(artifact, asset_path)
+            provenance = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
+            if provenance is not None:
+                provenance_path = asset_path.parent / str(provenance["name"])
+                verify_provenance_sidecar(
+                    provenance_path,
+                    provenance,
+                    identifier=artifact.id,
+                    asset_name=asset_path.name,
+                    asset_sha256=str(artifact.asset["sha256"]),
+                )
         except (DataIntegrityError, OSError):
             return False
         return True
@@ -359,6 +446,13 @@ class DataStore:
             "asset_size": artifact.asset["size"],
             "manifest_sha256": artifact.manifest["sha256"],
         }
+        if artifact.sidecars:
+            metadata["sidecars"] = artifact.sidecars
+            provenance = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
+            if provenance is not None:
+                metadata["provenance_sidecar_path"] = str(
+                    (asset_path.parent / str(provenance["name"])).relative_to(self.root)
+                )
         if artifact.asset.get("logical_sha256"):
             metadata["logical_sha256"] = artifact.asset["logical_sha256"]
         artifacts[artifact.id] = metadata
@@ -376,6 +470,31 @@ class DataStore:
             )
         return value
 
+    def provenance_sidecar(self, identifier: str) -> tuple[Path, dict[str, Any]] | None:
+        metadata = self.metadata(identifier)
+        sidecars = metadata.get("sidecars", {})
+        if not isinstance(sidecars, dict):
+            raise DataIntegrityError(
+                f"invalid sidecars metadata for installed lexicon {identifier}"
+            )
+        descriptor = sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        if descriptor is None:
+            return None
+        if not isinstance(descriptor, dict):
+            raise DataIntegrityError(
+                f"invalid provenance metadata for installed lexicon {identifier}"
+            )
+        data_version = metadata.get("data_version")
+        if not isinstance(data_version, str):
+            raise DataIntegrityError(f"missing data version for installed lexicon {identifier}")
+        path = self._local_path(metadata.get("provenance_sidecar_path"), identifier)
+        expected = self._version_dir(identifier, data_version) / self._safe_filename(
+            descriptor.get("name"), "provenance sidecar"
+        )
+        if path != expected or not path.is_file():
+            raise DataIntegrityError(f"installed provenance sidecar is missing for {identifier}")
+        return path, descriptor
+
     def path(self, identifier: str) -> Path:
         metadata = self.metadata(identifier)
         path = self._local_path(metadata.get("asset_path"), identifier)
@@ -385,7 +504,85 @@ class DataStore:
             )
         return path
 
-    def verify(self, identifier: str) -> bool:
+    def _verify_installed_provenance_sidecar(
+        self,
+        metadata: dict[str, Any],
+        manifest: dict[str, Any],
+        asset_path: Path,
+        *,
+        validate_records: bool = True,
+    ) -> None:
+        raw_catalog_sidecars = metadata.get("sidecars", {})
+        raw_manifest_sidecars = manifest.get("sidecars", {})
+        if not isinstance(raw_catalog_sidecars, dict) or not isinstance(
+            raw_manifest_sidecars, dict
+        ):
+            raise DataIntegrityError("invalid installed provenance sidecars metadata")
+        catalog_sidecar = raw_catalog_sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        manifest_sidecar = raw_manifest_sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        if catalog_sidecar is None and manifest_sidecar is None:
+            if "provenance_sidecar_path" in metadata:
+                raise DataIntegrityError("installed provenance sidecar path has no descriptor")
+            return
+        if not isinstance(catalog_sidecar, dict) or not isinstance(manifest_sidecar, dict):
+            raise DataIntegrityError("catalog and manifest provenance sidecars disagree")
+        try:
+            _validate_provenance_sidecar(
+                catalog_sidecar,
+                label="installed provenance sidecar",
+                identifier=str(metadata.get("id")),
+                asset={"name": asset_path.name, "sha256": metadata.get("asset_sha256")},
+                require_url=False,
+            )
+            _validate_provenance_sidecar(
+                manifest_sidecar,
+                label="manifest provenance sidecar",
+                identifier=str(metadata.get("id")),
+                asset={"name": asset_path.name, "sha256": metadata.get("asset_sha256")},
+                require_url=False,
+            )
+        except CatalogError as exc:
+            raise DataIntegrityError(str(exc)) from exc
+        for key in (
+            "kind",
+            "schema_version",
+            "format",
+            "name",
+            "sha256",
+            "size",
+            "asset_id",
+            "asset_name",
+            "asset_sha256",
+            "record_count",
+            "pronunciation_coverage_count",
+            "inventory_key_count",
+            "legacy_only_key_count",
+            "legacy_only_asset_key_count",
+        ):
+            if catalog_sidecar.get(key) != manifest_sidecar.get(key):
+                raise DataIntegrityError(f"installed provenance sidecar {key} mismatch")
+        data_version = metadata.get("data_version")
+        if not isinstance(data_version, str):
+            raise DataIntegrityError("missing data version for installed provenance sidecar")
+        version_dir = self._version_dir(str(metadata.get("id")), data_version)
+        name = self._safe_filename(catalog_sidecar.get("name"), "provenance sidecar")
+        expected_path = version_dir / name
+        relative_path = metadata.get("provenance_sidecar_path")
+        if (
+            not isinstance(relative_path, str)
+            or self._local_path(relative_path, str(metadata.get("id"))) != expected_path
+        ):
+            raise DataIntegrityError("installed provenance sidecar path mismatch")
+        verify_provenance_sidecar(
+            expected_path,
+            catalog_sidecar,
+            identifier=str(metadata.get("id")),
+            asset_name=asset_path.name,
+            asset_sha256=str(metadata.get("asset_sha256")),
+            validate_records=validate_records,
+        )
+
+    def _verify(self, identifier: str, *, verify_provenance_structure: bool) -> bool:
         metadata = self.metadata(identifier)
         try:
             asset = self._local_path(metadata.get("asset_path"), identifier)
@@ -396,11 +593,26 @@ class DataStore:
                 "manifest_sha256"
             ):
                 return False
+            manifest_value = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(manifest_value, dict):
+                return False
+            self._verify_installed_provenance_sidecar(
+                metadata,
+                manifest_value,
+                asset,
+                validate_records=verify_provenance_structure,
+            )
             with g2lex.open(asset) as lexicon:
                 len(lexicon)
-        except (DataIntegrityError, OSError, ValueError, g2lex.LexiconFormatError):
+        except (CatalogError, DataIntegrityError, OSError, ValueError, g2lex.LexiconFormatError):
             return False
         return True
+
+    def verify(self, identifier: str) -> bool:
+        return self._verify(identifier, verify_provenance_structure=True)
+
+    def _verify_for_provenance_inspection(self, identifier: str) -> bool:
+        return self._verify(identifier, verify_provenance_structure=False)
 
     def remove(self, identifier: str) -> None:
         index = self._read_index()
@@ -421,6 +633,25 @@ class DataStore:
             )
         self._safe_filename(asset_path.name, "asset")
         self._safe_filename(manifest_path.name, "manifest")
+        sidecars = metadata.get("sidecars", {})
+        if not isinstance(sidecars, dict):
+            raise DataIntegrityError(
+                f"invalid sidecars metadata for installed lexicon {identifier}"
+            )
+        provenance = sidecars.get(_PROVENANCE_SIDECAR_KIND)
+        if provenance is not None:
+            if not isinstance(provenance, dict):
+                raise DataIntegrityError(
+                    f"invalid provenance metadata for installed lexicon {identifier}"
+                )
+            sidecar_name = self._safe_filename(provenance.get("name"), "provenance sidecar")
+            sidecar_path = self._local_path(metadata.get("provenance_sidecar_path"), identifier)
+            if sidecar_path != version_dir / sidecar_name:
+                raise DataIntegrityError(
+                    f"installed provenance sidecar path does not match data version for {identifier}"
+                )
+        elif "provenance_sidecar_path" in metadata:
+            raise DataIntegrityError(f"provenance sidecar path has no descriptor for {identifier}")
         if version_dir.exists():
             if not version_dir.is_dir():
                 raise DataIntegrityError(

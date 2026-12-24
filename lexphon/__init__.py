@@ -24,6 +24,11 @@ from .errors import (
     UnknownWordError,
     UnsupportedAlphabetError,
 )
+from .inspection import (
+    PronunciationProvenanceVariant,
+    ProvenanceInspection,
+    inspect_provenance,
+)
 from .language import normalize_language_tag
 from .models import (
     PhonemizationResult,
@@ -55,10 +60,12 @@ __all__ = [
     "PhonemizationResult",
     "Phonemizer",
     "PronunciationLanguageMarker",
+    "PronunciationProvenanceVariant",
     "PronunciationProvider",
     "PronunciationSource",
     "PronunciationToken",
     "PronunciationVariant",
+    "ProvenanceInspection",
     "ProviderError",
     "ProviderExecutionError",
     "ProviderOutputError",
@@ -67,6 +74,7 @@ __all__ = [
     "UnsupportedAlphabetError",
     "__version__",
     "create_provider",
+    "inspect_provenance",
     "normalize_language_tag",
     "normalize_pronunciation",
 ]
