@@ -1,0 +1,44 @@
+rows:
+  - sha: 9c82295126df453fe3db5f9adafda8ce8e32537e
+    inspected: true
+    inspected_paths:
+      - README.md
+      - docs/ARCHITECTURE.md
+      - docs/KOKOROG2P_INTEGRATION.md
+      - docs/changelog.md
+      - lexphon/cli.py
+      - lexphon/engine.py
+      - lexphon/inspection.py
+      - lexphon/layers.py
+      - tests/test_mvp.py
+      - tests/test_production.py
+    observed_behavior: "CLI lookup exposes stored tags and pronunciation variants; explicit opaque encodings can be displayed without changing the IPA Python API."
+    public_impact: public
+    decision: accepted
+    target_entry_key: null
+    target_entry_id: null
+    notes: ""
+    stale: false
+  - sha: b547183c9e8ca76cb5a4babfec8c9e94ef6495cb
+    inspected: true
+    inspected_paths:
+      - README.md
+      - benchmarks/provenance_lookup.py
+      - docs/PRONUNCIATION_PROVENANCE.md
+      - docs/index.md
+      - lexphon/__init__.py
+      - lexphon/catalog.py
+      - lexphon/cli.py
+      - lexphon/errors.py
+      - lexphon/inspection.py
+      - lexphon/provenance.py
+      - lexphon/store.py
+      - tests/test_provenance_catalog.py
+      - tests/test_provenance_install.py
+    observed_behavior: "Installation validates pronunciation provenance sidecars and opt-in Python and CLI inspection reports source records offline."
+    public_impact: public
+    decision: accepted
+    target_entry_key: null
+    target_entry_id: null
+    notes: ""
+    stale: false

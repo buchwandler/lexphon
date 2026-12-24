@@ -1,0 +1,59 @@
+{
+  "candidate_count": 2,
+  "candidates": [
+    {
+      "additions": 968,
+      "deletions": 52,
+      "patch_file": "9c82295126df453fe3db5f9adafda8ce8e32537e.patch",
+      "patch_sha256": "0bfaf43ceb9f052378484d01928eed2d577c259d3d331d21b10c4446d6241e0f",
+      "paths": [
+        "README.md",
+        "docs/ARCHITECTURE.md",
+        "docs/KOKOROG2P_INTEGRATION.md",
+        "docs/changelog.md",
+        "lexphon/cli.py",
+        "lexphon/engine.py",
+        "lexphon/inspection.py",
+        "lexphon/layers.py",
+        "tests/test_mvp.py",
+        "tests/test_production.py"
+      ],
+      "sha": "9c82295126df453fe3db5f9adafda8ce8e32537e",
+      "short_sha": "9c82295",
+      "source_ref": "git:9c82295126df453fe3db5f9adafda8ce8e32537e"
+    },
+    {
+      "additions": 1796,
+      "deletions": 13,
+      "patch_file": "b547183c9e8ca76cb5a4babfec8c9e94ef6495cb.patch",
+      "patch_sha256": "45a96a579b9a0353f4476fe07c599276296fa6bd2ac9095e495073ca2348bb51",
+      "paths": [
+        "README.md",
+        "benchmarks/provenance_lookup.py",
+        "docs/PRONUNCIATION_PROVENANCE.md",
+        "docs/index.md",
+        "lexphon/__init__.py",
+        "lexphon/catalog.py",
+        "lexphon/cli.py",
+        "lexphon/errors.py",
+        "lexphon/inspection.py",
+        "lexphon/provenance.py",
+        "lexphon/store.py",
+        "tests/test_provenance_catalog.py",
+        "tests/test_provenance_install.py"
+      ],
+      "sha": "b547183c9e8ca76cb5a4babfec8c9e94ef6495cb",
+      "short_sha": "b547183",
+      "source_ref": "git:b547183c9e8ca76cb5a4babfec8c9e94ef6495cb"
+    }
+  ],
+  "git_base_ref": "6eaaf5d0ec408497d042a2baaa59048aac1e08ae",
+  "git_base_sha": "6eaaf5d0ec408497d042a2baaa59048aac1e08ae",
+  "git_head_ref": "b547183c9e8ca76cb5a4babfec8c9e94ef6495cb",
+  "git_head_sha": "b547183c9e8ca76cb5a4babfec8c9e94ef6495cb",
+  "git_object_format": "sha1",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.2.6",
+  "schema_version": 1
+}

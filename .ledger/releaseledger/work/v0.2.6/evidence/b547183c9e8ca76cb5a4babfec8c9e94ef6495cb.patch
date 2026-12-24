@@ -1,0 +1,2126 @@
+ README.md                        |  13 +
+ benchmarks/provenance_lookup.py  | 252 ++++++++++++++++++
+ docs/PRONUNCIATION_PROVENANCE.md |  88 +++++++
+ docs/index.md                    |   1 +
+ lexphon/__init__.py              |   8 +
+ lexphon/catalog.py               |  89 ++++++-
+ lexphon/cli.py                   |  87 +++++-
+ lexphon/errors.py                |   2 +-
+ lexphon/inspection.py            | 134 +++++++++-
+ lexphon/provenance.py            | 208 +++++++++++++++
+ lexphon/store.py                 | 239 ++++++++++++++++-
+ tests/test_provenance_catalog.py | 136 ++++++++++
+ tests/test_provenance_install.py | 552 +++++++++++++++++++++++++++++++++++++++
+ 13 files changed, 1796 insertions(+), 13 deletions(-)
+
+diff --git a/README.md b/README.md
+index 66c9b67..f7bd466 100644
+--- a/README.md
++++ b/README.md
+@@ -59,6 +59,9 @@ lexphon data install th:lexhint-native
+ Applications that intentionally need an older `*:gold` application-specific asset should select it explicitly through their downstream integration.
+
+ Use `--catalog PATH_OR_URL` and `--data-home PATH` for a local release or alternate store. Installation downloads the manifest first, verifies manifest and asset hashes and sizes, checks catalog and manifest identity, opens the G2Lex asset, and atomically activates a complete version. A copied, pre-populated store eliminates Lexphon catalog and lexicon downloads during runtime. Optional providers have separate provisioning requirements.
++
++For `pronunciation-provenance`, Lexphon consumes the released g2lex-data schema-1 `jsonl+gzip` sidecar, referenced by catalog and manifest descriptors and bound to the exact asset. A missing descriptor remains compatible and reports unavailable; an advertised sidecar is required and verified before activation. Sidecar downloads happen only during explicit installation, never during ordinary lookup. The integration was verified against producer release `data-2026.12.20` (g2lex-data 0.1.0, G2Lex 0.1.10).
++See [pronunciation provenance diagnostics](docs/PRONUNCIATION_PROVENANCE.md) for the opt-in Python API, CLI options, status semantics, lifecycle, actual producer-fixture verification, and measured overhead.
+ The production German assets are `de-de:gold`, `de-de:crane`, `de-de:espeak`, and `de-de:olaph`. English CMUdict is available as the explicit ARPABET alternative `en-us:cmudict`. LexHint logical IDs use `:lexhint` for the preferred/default asset and `:lexhint-native` for an explicit native-Wiktionary alternative. Native-only languages such as Thai use only the native suffix; English's `en-us:lexhint` and `en-gb:lexhint` use native English Wiktionary.
+
+ Lexphon's generic Python `Phonemizer` still returns normalized IPA only. The CLI also provides an encoding-agnostic inspection path for diagnostics:
+@@ -92,6 +95,16 @@ The CLI lookup command inspects one installed entry without normalizing it:
+ lexphon lookup --language en-US --lexicon en-us:lexhint life
+ ```
+
++For opt-in sidecar diagnostics, add `--provenance`. Repeat `--lexicon` to state layer priority; this option verifies local metadata and remains offline:
++
++```bash
++lexphon lookup --language en-US \
++  --lexicon en-us:gold-expanded --lexicon en-us:lexhint \
++  --tag NOUN --provenance --json Read
++```
++
++See [the provenance guide](docs/PRONUNCIATION_PROVENANCE.md) for the Python API and status semantics.
++
+ For an explicitly selected opaque application-specific asset, CLI display preserves the stored strings and identifies the output encoding:
+
+ ```bash
+diff --git a/benchmarks/provenance_lookup.py b/benchmarks/provenance_lookup.py
+new file mode 100644
+index 0000000..76157f4
+--- /dev/null
++++ b/benchmarks/provenance_lookup.py
+@@ -0,0 +1,252 @@
++from __future__ import annotations
++
++import argparse
++import gzip
++import hashlib
++import json
++import statistics
++import tempfile
++import time
++from pathlib import Path
++from typing import Any
++
++import g2lex
++
++from lexphon.catalog import CatalogArtifact
++from lexphon.inspection import inspect_entry, inspect_provenance
++from lexphon.store import DataStore
++
++
++def _sha256(path: Path) -> str:
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def _build_artifact(root: Path, record_count: int) -> CatalogArtifact:
++    identifier = "en-us:gold-expanded"
++    name = "gold-expanded"
++    data_version = "provenance-benchmark"
++    release = root / data_version
++    release.mkdir(parents=True)
++
++    source = release / "asset.jsonl"
++    source.write_text(
++        '{"word":"example","kind":"scalar","value":"ˈɪɡzæmpəl"}\n',
++        encoding="utf-8",
++    )
++    asset_path = release / f"{name}.g2lex"
++    g2lex.pack_file(
++        source,
++        asset_path,
++        input_format="jsonl",
++        source_id="synthetic-provenance-benchmark",
++        metadata={"pronunciation_alphabet": "kokoro-v1"},
++    )
++    asset_sha256 = _sha256(asset_path)
++
++    rows: list[dict[str, Any]] = []
++    for index in range(record_count - 1):
++        key = f"synthetic-{index:05d}"
++        rows.append(
++            {
++                "record_type": "key",
++                "normalized_key": key,
++                "literal_keys": [key],
++                "initial_disposition": "ineligible",
++                "final_disposition": "skipped",
++                "output_has_pronunciation": False,
++                "output_pronunciations": [],
++                "unknown_outputs": [],
++            }
++        )
++    rows.append(
++        {
++            "record_type": "key",
++            "normalized_key": "example",
++            "literal_keys": ["example"],
++            "initial_disposition": "eligible_us_tagged_ipa",
++            "final_disposition": "existing",
++            "output_has_pronunciation": True,
++            "output_pronunciations": [
++                {
++                    "kokoro_v1": "ˈɪɡzæmpəl",
++                    "asset_variants": [{"asset_key": "example", "selectors": ["DEFAULT"]}],
++                    "source_references": [],
++                    "provenance_status": "unknown",
++                }
++            ],
++            "unknown_outputs": [],
++        }
++    )
++    header = {
++        "record_type": "metadata",
++        "schema_version": 1,
++        "kind": "pronunciation-provenance",
++        "asset_id": identifier,
++        "asset_name": asset_path.name,
++        "asset_sha256": asset_sha256,
++        "record_count": len(rows),
++        "pronunciation_coverage_count": 1,
++        "inventory_key_count": len(rows),
++        "legacy_only_key_count": 0,
++        "legacy_only_asset_key_count": 0,
++    }
++    sidecar_path = release / f"{name}.pronunciation-provenance.jsonl.gz"
++    sidecar_path.write_bytes(
++        gzip.compress(
++            b"".join(
++                (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
++                for row in [header, *rows]
++            ),
++            mtime=0,
++        )
++    )
++    descriptor = {
++        "kind": "pronunciation-provenance",
++        "schema_version": 1,
++        "format": "jsonl+gzip",
++        "name": sidecar_path.name,
++        "path": sidecar_path.name,
++        "url": sidecar_path.as_uri(),
++        "sha256": _sha256(sidecar_path),
++        "size": sidecar_path.stat().st_size,
++        "asset_id": identifier,
++        "asset_name": asset_path.name,
++        "asset_sha256": asset_sha256,
++        "record_count": len(rows),
++        "pronunciation_coverage_count": 1,
++        "inventory_key_count": len(rows),
++        "legacy_only_key_count": 0,
++        "legacy_only_asset_key_count": 0,
++    }
++    manifest_path = release / "manifest.json"
++    manifest = {
++        "manifest_version": 1,
++        "contract_version": 1,
++        "id": identifier,
++        "language": "en-US",
++        "name": name,
++        "display_name": "Synthetic provenance benchmark",
++        "kind": "pronunciation",
++        "phoneme_encoding": "kokoro-v1",
++        "data_version": data_version,
++        "asset": {
++            "name": asset_path.name,
++            "sha256": asset_sha256,
++            "size": asset_path.stat().st_size,
++        },
++        "sidecars": {
++            "pronunciation-provenance": {
++                key: value for key, value in descriptor.items() if key != "url"
++            }
++        },
++    }
++    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
++    manifest_sha256 = _sha256(manifest_path)
++    return CatalogArtifact.from_dict(
++        {
++            "id": identifier,
++            "language": "en-US",
++            "name": name,
++            "display_name": "Synthetic provenance benchmark",
++            "kind": "pronunciation",
++            "phoneme_encoding": "kokoro-v1",
++            "data_version": data_version,
++            "release_tag": f"data-{data_version}",
++            "manifest": {
++                "name": manifest_path.name,
++                "url": manifest_path.as_uri(),
++                "sha256": manifest_sha256,
++                "size": manifest_path.stat().st_size,
++            },
++            "asset": {
++                "name": asset_path.name,
++                "url": asset_path.as_uri(),
++                "sha256": asset_sha256,
++                "size": asset_path.stat().st_size,
++                "format": "g2lex",
++            },
++            "sidecars": {"pronunciation-provenance": descriptor},
++            "source": {},
++        }
++    )
++
++
++def _median_ms(operation: Any, iterations: int) -> float:
++    samples = []
++    for _ in range(iterations):
++        start = time.perf_counter_ns()
++        operation()
++        samples.append(time.perf_counter_ns() - start)
++    return statistics.median(samples) / 1_000_000
++
++
++def _measure_store(
++    store: DataStore, identifier: str, word: str, iterations: int
++) -> tuple[float, float]:
++    baseline_ms = _median_ms(
++        lambda: inspect_entry(word, language="en-US", lexicon_id=identifier, store=store),
++        iterations,
++    )
++    provenance_ms = _median_ms(
++        lambda: inspect_provenance(word, language="en-US", lexicons=[identifier], store=store),
++        iterations,
++    )
++    return baseline_ms, provenance_ms
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description="Measure opt-in provenance lookup overhead.")
++    parser.add_argument("--records", type=int, default=10_000)
++    parser.add_argument("--iterations", type=int, default=30)
++    parser.add_argument("--data-home", type=Path)
++    parser.add_argument("--lexicon", default="en-us:gold-expanded")
++    parser.add_argument("--word")
++    args = parser.parse_args()
++    if args.iterations < 1:
++        parser.error("--iterations must be positive")
++
++    if args.data_home is not None:
++        store = DataStore(args.data_home)
++        sidecar = store.provenance_sidecar(args.lexicon)
++        if sidecar is None:
++            parser.error(f"{args.lexicon} has no installed provenance sidecar")
++        sidecar_path, descriptor = sidecar
++        fixture_records = int(descriptor["record_count"])
++        word = args.word or "hello"
++        baseline_ms, provenance_ms = _measure_store(store, args.lexicon, word, args.iterations)
++    else:
++        if args.records < 2:
++            parser.error("--records must be at least 2")
++        with tempfile.TemporaryDirectory() as temporary:
++            root = Path(temporary)
++            artifact = _build_artifact(root, args.records)
++            store = DataStore(root / "store")
++            asset_path = store.install(artifact)
++            sidecar_path = asset_path.parent / str(
++                artifact.sidecars["pronunciation-provenance"]["name"]
++            )
++            fixture_records = args.records
++            baseline_ms, provenance_ms = _measure_store(
++                store, artifact.id, "example", args.iterations
++            )
++            fixture_sidecar_bytes = sidecar_path.stat().st_size
++        print(f"fixture_records={fixture_records}")
++        print(f"fixture_sidecar_bytes={fixture_sidecar_bytes}")
++        print(f"iterations={args.iterations}; statistic=median; timed_network=none")
++        print(f"inspect_entry_p50_ms={baseline_ms:.3f}")
++        print(f"inspect_provenance_p50_ms={provenance_ms:.3f}")
++        print(f"delta_p50_ms={provenance_ms - baseline_ms:.3f}")
++        return 0
++
++    print(f"fixture_records={fixture_records}")
++    print(f"fixture_sidecar_bytes={sidecar_path.stat().st_size}")
++    print(f"lexicon={args.lexicon}; word={word}")
++    print(f"iterations={args.iterations}; statistic=median; timed_network=none")
++    print(f"inspect_entry_p50_ms={baseline_ms:.3f}")
++    print(f"inspect_provenance_p50_ms={provenance_ms:.3f}")
++    print(f"delta_p50_ms={provenance_ms - baseline_ms:.3f}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/docs/PRONUNCIATION_PROVENANCE.md b/docs/PRONUNCIATION_PROVENANCE.md
+new file mode 100644
+index 0000000..4e451b9
+--- /dev/null
++++ b/docs/PRONUNCIATION_PROVENANCE.md
+@@ -0,0 +1,88 @@
++# Pronunciation provenance diagnostics
++
++Lexphon can install and inspect the `pronunciation-provenance` sidecar produced by g2lex-data. The feature is opt-in. Ordinary `Phonemizer` lookup, phonemization, rendering, and the existing result models do not read sidecars or make network requests.
++
++## Distribution and lifecycle
++
++The implementation follows the coordinated g2lex-data contract and has been verified against the producer-generated `data-2026.12.20` release. The producer contract describes a `jsonl+gzip` sidecar with schema version 1. Its descriptor is published in both the catalog artifact and release manifest under `sidecars["pronunciation-provenance"]`. The descriptor includes its name, URL (catalog only), size, SHA-256, record and coverage counts, and the exact asset ID, name, and SHA-256 it describes. The catalog and manifest descriptors must agree, apart from the catalog URL.
++
++An artifact with no descriptor remains compatible and reports provenance as unavailable. An artifact that advertises the descriptor requires the sidecar during installation. Lexphon stages it with the G2Lex asset and activates neither until the sidecar's binding, digest, size, gzip/JSONL structure, schema, records, and counts validate. A failure leaves the prior active version intact. Local verification, `data info`, upgrade, and removal include the sidecar. These operations are offline; installation is the operation that may download it.
++
++The sidecar is the g2lex-data producer format, not G2Lex's separate JSON provenance-sidecar API. Lexphon's existing dependency range (`g2lex>=0.1.8,<0.2`) is unchanged. The released fixture reports producer `g2lex-data` 0.1.0 and G2Lex 0.1.10; the installed runtime also uses G2Lex 0.1.10. This verifies compatibility for that producer release and schema version, not for untested future versions. This feature-bearing source checkout reports Lexphon `0.2.6.dev1+g9c8229512`; no public Lexphon release containing the integration is published yet, so the minimum public package version will be fixed at that release boundary.
++
++## Python API
++
++```python
++from lexphon import DataStore, inspect_provenance
++
++result = inspect_provenance(
++    "Read",
++    language="en-US",
++    lexicons=["en-us:gold-expanded", "en-us:lexhint"],  # lookup priority order
++    tag="NOUN",
++    store=DataStore(),
++)
++if result is not None:
++    print(result.lexicon_id, result.matched_key, result.selected_tag, result.selected_via)
++    for variant in result.variants:
++        print(variant.variant_index, variant.stored_pronunciation, variant.status)
++```
++
++The function follows the same layer and candidate order as Lexphon's lexicon lookup, skips entries that do not resolve to a pronunciation, and returns the first selected entry. `matched_key` is the candidate that won. `selected_tag` and `selected_via` report the resolved selector, including fallback to `DEFAULT`. For an untagged scalar or list, `selected_tag` is `None`.
++
++Each `PronunciationProvenanceVariant` contains the exact stored string and a zero-based `variant_index` in the selected G2Lex value. That index is not an upstream occurrence identifier. The current producer sidecar has no exact variant index, so repeated identical strings, or multiple matching producer records, report `ambiguous` rather than assigning evidence by position. The `record` field, when present, contains the producer inventory row and matching output-pronunciation record, including its source references. `provenance_status` copies the producer's status field; it is not a Lexphon assessment of source quality or locale.
++
++`runtime_pronunciation` is `None`: this diagnostic does not transform the stored value. In particular, `kokoro-v1` strings stay opaque and are not treated as IPA. Producer-side source fields and stored Kokoro output remain available separately in `record`.
++
++Variant statuses mean:
++
++- `available`: one unambiguous producer record matches the exact stored key, selector, and pronunciation.
++- `unavailable`: the installed artifact has no provenance descriptor, as with legacy data.
++- `unrecorded`: a sidecar is installed, but it contains no matching output record.
++- `ambiguous`: the sidecar cannot identify one exact occurrence, commonly because identical values repeat.
++
++The API verifies local asset and manifest hashes plus the sidecar size and SHA-256 before inspection. Full sidecar row, schema, binding, and count validation runs at installation and through the default `DataStore.verify`. The opt-in lookup then scans the gzip stream for the exact asset key and parses matching rows only. It makes no network requests. Invalid or changed installed data raises `DataIntegrityError`; a missing word or one with no selected pronunciation returns `None`.
++
++## CLI
++
++Use `lookup --provenance` to include the same diagnostic in text or JSON output:
++
++```bash
++lexphon lookup --language en-US \
++  --lexicon en-us:gold-expanded --lexicon en-us:lexhint \
++  --tag NOUN --provenance --json Read
++```
++
++Repeated `--lexicon` values define priority order when `--provenance` is present. Without the flag, `lookup` keeps its existing single-lexicon behavior and does not load provenance. JSON adds a `provenance` object with the winning layer, key, resolved selector, per-value status, raw stored value, producer record, and `runtime_pronunciation: null`. Text output prints the same information. Invalid local metadata is reported as a Lexphon integrity error (exit status 2); a missing word returns status 1.
++
++## Measured overhead
++
++The benchmark script creates and installs a synthetic fixture, then compares local `inspect_entry` with `inspect_provenance` using median `time.perf_counter_ns()` across the configured iterations. Reproduce the 10,000-record run with:
++
++```bash
++python -m benchmarks.provenance_lookup --records 10000 --iterations 30
++```
++
++For an already installed producer fixture, benchmark it without downloading or installing anything:
++
++```bash
++python -m benchmarks.provenance_lookup \
++  --data-home /path/to/installed/store \
++  --lexicon en-us:gold-expanded --word hello --iterations 3
++```
++
++The recorded environment was Python 3.13.17 on Linux x86_64 under WSL2. The gzip sidecar was 59,843 bytes, with one pronunciation record at the final row. The fixture was installed through local file URLs, and timed calls made no network requests.
++
++| Operation                |       p50 |
++| ------------------------ | --------: |
++| `inspect_entry` baseline |  0.525 ms |
++| `inspect_provenance`     | 54.597 ms |
++| Difference               | 54.072 ms |
++
++This synthetic stress fixture is not a producer release fixture or a production latency guarantee. A producer-generated fixture from `data-2026.12.20` was also installed and measured locally after acquisition. It used the 76,818,370-byte sidecar with 1,374,675 records. In one offline run with `hello` and 3 iterations, median `inspect_entry` was 8.326 ms, median `inspect_provenance` was 4,144.176 ms, and the difference was 4,135.850 ms.
++
++The release manifest reports producer g2lex-data 0.1.0 and G2Lex 0.1.10; runtime G2Lex was 0.1.10. Timed calls made no network requests. The opt-in lookup authenticates the sidecar digest and scans its compressed stream, so latency scales with sidecar size. Ordinary phonemization does not read or scan the sidecar. Frequent interactive diagnostics at this scale would need an indexed producer format.
++
++## Release gate
++
++The released integration was installed and verified end to end against producer-generated `data-2026.12.20`: the catalog, manifest, 76,818,370-byte sidecar, all 1,374,675 records, offline runtime inspection, and exact `hello` selection were checked. No US attestation, speaker locale, source quality, or missing historical provenance is inferred from stored pronunciations or sidecar presence.
+diff --git a/docs/index.md b/docs/index.md
+index c0f77a1..4560320 100644
+--- a/docs/index.md
++++ b/docs/index.md
+@@ -17,6 +17,7 @@ ARCHITECTURE
+ KOKOROG2P_INTEGRATION
+ MIGRATING_0_2
+ changelog
++PRONUNCIATION_PROVENANCE
+ ```
+
+ See the [README](https://github.com/buchwandler/lexphon) for the complete installation instructions, API reference, CLI examples, and data-source boundaries.
+diff --git a/lexphon/__init__.py b/lexphon/__init__.py
+index e891105..dc0fcec 100644
+--- a/lexphon/__init__.py
++++ b/lexphon/__init__.py
+@@ -24,6 +24,11 @@ from .errors import (
+     UnknownWordError,
+     UnsupportedAlphabetError,
+ )
++from .inspection import (
++    PronunciationProvenanceVariant,
++    ProvenanceInspection,
++    inspect_provenance,
++)
+ from .language import normalize_language_tag
+ from .models import (
+     PhonemizationResult,
+@@ -55,10 +60,12 @@ __all__ = [
+     "PhonemizationResult",
+     "Phonemizer",
+     "PronunciationLanguageMarker",
++    "PronunciationProvenanceVariant",
+     "PronunciationProvider",
+     "PronunciationSource",
+     "PronunciationToken",
+     "PronunciationVariant",
++    "ProvenanceInspection",
+     "ProviderError",
+     "ProviderExecutionError",
+     "ProviderOutputError",
+@@ -67,6 +74,7 @@ __all__ = [
+     "UnsupportedAlphabetError",
+     "__version__",
+     "create_provider",
++    "inspect_provenance",
+     "normalize_language_tag",
+     "normalize_pronunciation",
+ ]
+diff --git a/lexphon/catalog.py b/lexphon/catalog.py
+index c86946b..0f0c17f 100644
+--- a/lexphon/catalog.py
++++ b/lexphon/catalog.py
+@@ -4,7 +4,7 @@ import json
+ import os
+ import re
+ import urllib.request
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any
+ from urllib.parse import urlparse
+@@ -57,6 +57,90 @@ def _validate_reference(value: object, label: str, *, require_size: bool) -> dic
+     return value
+
+
++_PROVENANCE_SIDECAR_KIND = "pronunciation-provenance"
++_PROVENANCE_SIDECAR_FORMAT = "jsonl+gzip"
++_PROVENANCE_SIDECAR_SCHEMA = 1
++
++
++def _validate_provenance_sidecar(
++    value: object,
++    *,
++    label: str,
++    identifier: str,
++    asset: dict[str, Any],
++    require_url: bool,
++) -> dict[str, Any]:
++    if not isinstance(value, dict):
++        raise CatalogError(f"{label} must be an object")
++    if value.get("kind") != _PROVENANCE_SIDECAR_KIND:
++        raise CatalogError(f"{label}.kind must be {_PROVENANCE_SIDECAR_KIND!r}")
++    schema = value.get("schema_version")
++    if (
++        not isinstance(schema, int)
++        or isinstance(schema, bool)
++        or schema != _PROVENANCE_SIDECAR_SCHEMA
++    ):
++        raise CatalogError(f"unsupported {label} schema_version: {schema!r}")
++    if value.get("format") != _PROVENANCE_SIDECAR_FORMAT:
++        raise CatalogError(f"unsupported {label} format: {value.get('format')!r}")
++    if require_url:
++        _validate_reference(value, label, require_size=True)
++    else:
++        _require_text(value, "name", label)
++        _require_hash(value.get("sha256"), f"{label}.sha256")
++        _require_size(value.get("size"), f"{label}.size")
++    name = _require_text(value, "name", label)
++    if Path(name).name != name or name in {".", ".."}:
++        raise CatalogError(f"{label}.name must be a plain filename")
++    path = value.get("path")
++    if path is not None and path != name:
++        raise CatalogError(f"{label}.path must match its name")
++    if value.get("asset_id") != identifier:
++        raise CatalogError(f"{label} asset_id does not match artifact {identifier}")
++    if value.get("asset_name") != asset.get("name"):
++        raise CatalogError(f"{label} asset_name does not match artifact {identifier}")
++    if value.get("asset_sha256") != asset.get("sha256"):
++        raise CatalogError(f"{label} asset_sha256 does not match artifact {identifier}")
++    for key in (
++        "record_count",
++        "pronunciation_coverage_count",
++        "inventory_key_count",
++        "legacy_only_key_count",
++        "legacy_only_asset_key_count",
++    ):
++        count = value.get(key)
++        if count is not None and (
++            not isinstance(count, int) or isinstance(count, bool) or count < 0
++        ):
++            raise CatalogError(f"{label}.{key} must be a non-negative integer")
++    return value
++
++
++def _validate_sidecars(
++    value: object,
++    *,
++    identifier: str,
++    asset: dict[str, Any],
++) -> dict[str, dict[str, Any]]:
++    if value is None:
++        return {}
++    if not isinstance(value, dict):
++        raise CatalogError(f"artifact {identifier} sidecars must be an object")
++    sidecars: dict[str, dict[str, Any]] = {}
++    for kind, descriptor in value.items():
++        if not isinstance(kind, str) or not isinstance(descriptor, dict):
++            raise CatalogError(f"artifact {identifier} has an invalid sidecar descriptor")
++        if kind == _PROVENANCE_SIDECAR_KIND:
++            sidecars[kind] = _validate_provenance_sidecar(
++                descriptor,
++                label=f"artifact {identifier} sidecar {kind}",
++                identifier=identifier,
++                asset=asset,
++                require_url=True,
++            )
++    return sidecars
++
++
+ @dataclass(frozen=True, slots=True)
+ class CatalogArtifact:
+     id: str
+@@ -70,6 +154,7 @@ class CatalogArtifact:
+     manifest: dict[str, Any]
+     asset: dict[str, Any]
+     source: dict[str, Any]
++    sidecars: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+     @classmethod
+     def from_dict(cls, value: dict[str, Any]) -> CatalogArtifact:
+@@ -105,6 +190,7 @@ class CatalogArtifact:
+         source = value.get("source", {})
+         if not isinstance(source, dict):
+             raise CatalogError(f"artifact {identifier} source must be an object")
++        sidecars = _validate_sidecars(value.get("sidecars"), identifier=identifier, asset=asset)
+         return cls(
+             id=identifier,
+             language=language,
+@@ -117,6 +203,7 @@ class CatalogArtifact:
+             manifest=manifest,
+             asset=asset,
+             source=source,
++            sidecars=sidecars,
+         )
+
+
+diff --git a/lexphon/cli.py b/lexphon/cli.py
+index f5252ef..076954a 100644
+--- a/lexphon/cli.py
++++ b/lexphon/cli.py
+@@ -13,9 +13,11 @@ from .errors import DataDownloadError, LexphonError, UnsupportedAlphabetError
+ from .inspection import (
+     LexiconEntryInspection,
+     OpaqueDisplayResolver,
++    ProvenanceInspection,
+     RawPhonemizationResult,
+     RawPronunciationToken,
+     inspect_entry,
++    inspect_provenance,
+ )
+ from .layers import ensure_normalizable_encoding, open_installed_pronunciation_layer
+ from .profiles import ProfileRegistry
+@@ -269,14 +271,20 @@ def _build_lookup_parser(*, prog: str) -> argparse.ArgumentParser:
+     )
+     parser.add_argument(
+         "--lexicon",
++        action="append",
+         required=True,
+         metavar="ID",
+-        help="installed pronunciation lexicon ID",
++        help="installed lexicon ID; repeat to define lookup precedence",
+     )
+     parser.add_argument(
+         "--tag",
+         help="selector tag to resolve while displaying every stored tag",
+     )
++    parser.add_argument(
++        "--provenance",
++        action="store_true",
++        help="verify and inspect exact selected pronunciation provenance",
++    )
+     parser.add_argument("--json", action="store_true")
+     parser.add_argument("--data-home", metavar="PATH")
+     parser.add_argument("word")
+@@ -307,6 +315,32 @@ def _lookup_payload(entry: LexiconEntryInspection) -> dict[str, object]:
+     }
+
+
++def _provenance_payload(inspection: ProvenanceInspection) -> dict[str, object]:
++    return {
++        "schema_version": 1,
++        "query": inspection.query,
++        "language": inspection.language,
++        "lexicon_id": inspection.lexicon_id,
++        "matched_key": inspection.matched_key,
++        "source_encoding": inspection.source_encoding,
++        "requested_tag": inspection.requested_tag,
++        "selected_tag": inspection.selected_tag,
++        "selected_via": inspection.selected_via,
++        "variants": [
++            {
++                "variant_index": variant.variant_index,
++                "stored_pronunciation": variant.stored_pronunciation,
++                "selector_tag": variant.selector_tag,
++                "status": variant.status,
++                "provenance_status": variant.provenance_status,
++                "runtime_pronunciation": variant.runtime_pronunciation,
++                "record": variant.record,
++            }
++            for variant in inspection.variants
++        ],
++    }
++
++
+ def _print_lookup_entry(entry: LexiconEntryInspection) -> None:
+     print(f"word:            {entry.query}")
+     print(f"matched_key:     {entry.matched_key}")
+@@ -355,23 +389,66 @@ def _print_lookup_entry(entry: LexiconEntryInspection) -> None:
+         print("  -")
+
+
++def _print_lookup_provenance(inspection: ProvenanceInspection) -> None:
++    print()
++    print("provenance:")
++    print(f"  winning_lexicon: {inspection.lexicon_id}")
++    print(f"  matched_key:     {inspection.matched_key}")
++    print(f"  selected_tag:    {inspection.selected_tag or '-'}")
++    print(f"  selected_via:    {inspection.selected_via}")
++    for variant in inspection.variants:
++        print(f"  variant[{variant.variant_index}]: {variant.status}")
++        print(f"    stored_pronunciation: {variant.stored_pronunciation}")
++        print(f"    provenance_status:    {variant.provenance_status or '-'}")
++        print("    runtime_pronunciation: <not transformed>")
++        if variant.record is not None:
++            record = json.dumps(variant.record, ensure_ascii=False, sort_keys=True)
++            print(f"    record: {record}")
++
++
+ def _lookup_main(argv: list[str]) -> int:
+     parser = _build_lookup_parser(prog="lexphon lookup")
+     args = parser.parse_args(argv)
++    store = DataStore(args.data_home)
++    provenance: ProvenanceInspection | None = None
++    if args.provenance:
++        provenance = inspect_provenance(
++            args.word,
++            language=args.language,
++            lexicons=args.lexicon,
++            tag=args.tag,
++            store=store,
++        )
++        if provenance is None:
++            print(
++                f"lexphon: {args.word!r} was not found in {', '.join(args.lexicon)}",
++                file=sys.stderr,
++            )
++            return 1
++        lexicon_id = provenance.lexicon_id
++    else:
++        if len(args.lexicon) != 1:
++            parser.error("repeat --lexicon only with --provenance")
++        lexicon_id = args.lexicon[0]
+     entry = inspect_entry(
+         args.word,
+         language=args.language,
+-        lexicon_id=args.lexicon,
++        lexicon_id=lexicon_id,
+         tag=args.tag,
+-        store=DataStore(args.data_home),
++        store=store,
+     )
+     if entry is None:
+-        print(f"lexphon: {args.word!r} was not found in {args.lexicon}", file=sys.stderr)
++        print(f"lexphon: {args.word!r} was not found in {lexicon_id}", file=sys.stderr)
+         return 1
+     if args.json:
+-        print(json.dumps(_lookup_payload(entry), ensure_ascii=False))
++        payload = _lookup_payload(entry)
++        if provenance is not None:
++            payload["provenance"] = _provenance_payload(provenance)
++        print(json.dumps(payload, ensure_ascii=False))
+     else:
+         _print_lookup_entry(entry)
++        if provenance is not None:
++            _print_lookup_provenance(provenance)
+     return 0
+
+
+diff --git a/lexphon/errors.py b/lexphon/errors.py
+index c85ff29..084a618 100644
+--- a/lexphon/errors.py
++++ b/lexphon/errors.py
+@@ -7,7 +7,7 @@ class CatalogError(LexphonError):
+
+
+ class DataDownloadError(LexphonError):
+-    """A catalog-referenced manifest or asset could not be retrieved."""
++    """A catalog-referenced manifest, asset, or sidecar could not be retrieved."""
+
+     def __init__(
+         self,
+diff --git a/lexphon/inspection.py b/lexphon/inspection.py
+index b8c2b49..ab71fcb 100644
+--- a/lexphon/inspection.py
++++ b/lexphon/inspection.py
+@@ -2,13 +2,14 @@ from __future__ import annotations
+
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+-from typing import Literal
++from typing import Any, Literal
+
+ import g2lex
+
+-from .errors import UnknownWordError
++from .errors import DataIntegrityError, UnknownWordError
+ from .layers import OpenedLexiconLayer, open_installed_pronunciation_layer
+ from .profiles import LanguageProfile, ProfileRegistry
++from .provenance import iter_provenance_rows
+ from .store import DataStore
+ from .tokenizer import tokenize
+
+@@ -55,6 +56,33 @@ class LexiconEntryInspection:
+         return tuple(item.tag for item in self.stored if item.tag is not None)
+
+
++ProvenanceStatus = Literal["available", "unavailable", "unrecorded", "ambiguous"]
++
++
++@dataclass(frozen=True, slots=True)
++class PronunciationProvenanceVariant:
++    variant_index: int
++    stored_pronunciation: str
++    selector_tag: str | None
++    status: ProvenanceStatus
++    provenance_status: str | None = None
++    record: dict[str, Any] | None = None
++    runtime_pronunciation: str | None = None
++
++
++@dataclass(frozen=True, slots=True)
++class ProvenanceInspection:
++    query: str
++    language: str
++    lexicon_id: str
++    matched_key: str
++    source_encoding: str
++    requested_tag: str | None
++    selected_tag: str | None
++    selected_via: SelectionMode
++    variants: tuple[PronunciationProvenanceVariant, ...]
++
++
+ @dataclass(frozen=True, slots=True)
+ class RawPronunciationVariant:
+     pronunciation: str
+@@ -241,6 +269,108 @@ def inspect_entry(
+     return None
+
+
++def inspect_provenance(
++    word: str,
++    *,
++    language: str,
++    lexicons: Sequence[str],
++    tag: str | None = None,
++    store: DataStore | None = None,
++    profiles: ProfileRegistry | None = None,
++) -> ProvenanceInspection | None:
++    """Inspect provenance for the actual winning stored pronunciation occurrences."""
++    store = store if store is not None else DataStore()
++    profile = (profiles or ProfileRegistry()).resolve(language)
++    layers: list[OpenedLexiconLayer] = []
++    try:
++        for identifier in lexicons:
++            layers.append(open_installed_pronunciation_layer(store, profile.language, identifier))
++        for layer in layers:
++            for candidate in profile.candidates(word):
++                value = layer.lexicon.get(candidate, None)
++                if value is None:
++                    continue
++                inspected = inspect_value(value, tag=tag)
++                if not inspected.selected_values:
++                    continue
++                if not store._verify_for_provenance_inspection(layer.identifier):
++                    raise DataIntegrityError(
++                        f"installed lexicon or provenance metadata failed verification: {layer.identifier}"
++                    )
++                sidecar = store.provenance_sidecar(layer.identifier)
++                selector = inspected.selected_tag or "DEFAULT"
++                records: dict[str, list[dict[str, Any]]] = {}
++                if sidecar is not None:
++                    sidecar_path, _descriptor = sidecar
++                    for row in iter_provenance_rows(sidecar_path, asset_key=candidate):
++                        for output in row.get("output_pronunciations", []):
++                            if not isinstance(output, dict):
++                                continue
++                            pronunciation = output.get("kokoro_v1")
++                            variants = output.get("asset_variants")
++                            if not isinstance(pronunciation, str) or not isinstance(variants, list):
++                                continue
++                            if any(
++                                isinstance(variant, dict)
++                                and variant.get("asset_key") == candidate
++                                and isinstance(variant.get("selectors"), list)
++                                and selector in variant["selectors"]
++                                for variant in variants
++                            ):
++                                records.setdefault(pronunciation, []).append(
++                                    {"inventory_record": row, "output_pronunciation": output}
++                                )
++                value_counts = {
++                    pronunciation: inspected.selected_values.count(pronunciation)
++                    for pronunciation in set(inspected.selected_values)
++                }
++                variants = []
++                for index, pronunciation in enumerate(inspected.selected_values):
++                    provenance_status: str | None = None
++                    matches = records.get(pronunciation, [])
++                    if sidecar is None:
++                        status: ProvenanceStatus = "unavailable"
++                        record = None
++                    elif not matches:
++                        status = "unrecorded"
++                        record = None
++                    elif value_counts[pronunciation] > 1 or len(matches) > 1:
++                        status = "ambiguous"
++                        record = None
++                    else:
++                        status = "available"
++                        record = matches[0]
++                        output_record = record["output_pronunciation"]
++                        source_status = output_record.get("provenance_status")
++                        if isinstance(source_status, str):
++                            provenance_status = source_status
++                    variants.append(
++                        PronunciationProvenanceVariant(
++                            variant_index=index,
++                            stored_pronunciation=pronunciation,
++                            selector_tag=inspected.selected_tag,
++                            status=status,
++                            provenance_status=provenance_status,
++                            record=record,
++                        )
++                    )
++                return ProvenanceInspection(
++                    query=word,
++                    language=profile.language,
++                    lexicon_id=layer.identifier,
++                    matched_key=candidate,
++                    source_encoding=layer.encoding,
++                    requested_tag=tag,
++                    selected_tag=inspected.selected_tag,
++                    selected_via=inspected.selected_via,
++                    variants=tuple(variants),
++                )
++    finally:
++        for layer in layers:
++            layer.lexicon.close()
++    return None
++
++
+ class OpaqueDisplayResolver:
+     def __init__(
+         self,
+diff --git a/lexphon/provenance.py b/lexphon/provenance.py
+new file mode 100644
+index 0000000..959f286
+--- /dev/null
++++ b/lexphon/provenance.py
+@@ -0,0 +1,208 @@
++from __future__ import annotations
++
++import gzip
++import hashlib
++import json
++import re
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++from .errors import DataIntegrityError
++
++_PROVENANCE_KIND = "pronunciation-provenance"
++_PROVENANCE_FORMAT = "jsonl+gzip"
++_PROVENANCE_SCHEMA = 1
++
++
++def verify_provenance_sidecar(
++    path: Path,
++    descriptor: dict[str, Any],
++    *,
++    identifier: str,
++    asset_name: str,
++    asset_sha256: str,
++    validate_records: bool = True,
++) -> None:
++    if path.name != descriptor.get("name"):
++        raise DataIntegrityError("provenance sidecar filename mismatch")
++    if descriptor.get("kind") != _PROVENANCE_KIND:
++        raise DataIntegrityError("unsupported provenance sidecar kind")
++    if descriptor.get("format") != _PROVENANCE_FORMAT:
++        raise DataIntegrityError("unsupported provenance sidecar format")
++    if descriptor.get("schema_version") != _PROVENANCE_SCHEMA:
++        raise DataIntegrityError("unsupported provenance sidecar schema")
++    if (
++        descriptor.get("asset_id") != identifier
++        or descriptor.get("asset_name") != asset_name
++        or descriptor.get("asset_sha256") != asset_sha256
++    ):
++        raise DataIntegrityError("provenance sidecar descriptor is bound to another asset")
++    if path.stat().st_size != descriptor.get("size"):
++        raise DataIntegrityError("provenance sidecar size mismatch")
++    if _sha256(path) != descriptor.get("sha256"):
++        raise DataIntegrityError("provenance sidecar SHA-256 mismatch")
++    if not validate_records:
++        return
++
++    records = 0
++    coverage = 0
++    inventory_keys = 0
++    legacy_keys = 0
++    legacy_asset_keys = 0
++    seen_keys: set[str] = set()
++    try:
++        with gzip.open(path, mode="rt", encoding="utf-8") as stream:
++            first_line = stream.readline()
++            if not first_line:
++                raise DataIntegrityError("provenance sidecar is empty")
++            header = json.loads(first_line)
++            if not isinstance(header, dict) or header.get("record_type") != "metadata":
++                raise DataIntegrityError("provenance sidecar metadata header is missing")
++            if (
++                header.get("schema_version") != _PROVENANCE_SCHEMA
++                or header.get("kind") != _PROVENANCE_KIND
++                or header.get("asset_id") != identifier
++                or header.get("asset_name") != asset_name
++                or header.get("asset_sha256") != asset_sha256
++            ):
++                raise DataIntegrityError("provenance sidecar is not bound to the exact asset")
++            expected_count = descriptor.get("record_count")
++            if (
++                not isinstance(expected_count, int)
++                or isinstance(expected_count, bool)
++                or expected_count < 0
++            ):
++                raise DataIntegrityError("invalid provenance sidecar record_count")
++            for line in stream:
++                row = json.loads(line)
++                _validate_row(row, seen_keys)
++                if row["record_type"] == "key":
++                    inventory_keys += 1
++                else:
++                    legacy_keys += 1
++                    legacy_asset_keys += len(row["asset_keys"])
++                output = row["output_pronunciations"]
++                coverage += int(bool(output))
++                records += 1
++    except DataIntegrityError:
++        raise
++    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
++        raise DataIntegrityError(f"invalid provenance sidecar content: {exc}") from exc
++
++    if records != expected_count or header.get("record_count") != records:
++        raise DataIntegrityError("provenance sidecar record count mismatch")
++    if descriptor.get("pronunciation_coverage_count") != coverage:
++        raise DataIntegrityError("provenance sidecar coverage count mismatch")
++    if header.get("pronunciation_coverage_count") != coverage:
++        raise DataIntegrityError("provenance sidecar header coverage count mismatch")
++    for key, actual in (
++        ("inventory_key_count", inventory_keys),
++        ("legacy_only_key_count", legacy_keys),
++        ("legacy_only_asset_key_count", legacy_asset_keys),
++    ):
++        if descriptor.get(key) is not None and descriptor[key] != actual:
++            raise DataIntegrityError(f"provenance sidecar {key} mismatch")
++        if header.get(key) is not None and header[key] != actual:
++            raise DataIntegrityError(f"provenance sidecar header {key} mismatch")
++
++
++def iter_provenance_rows(path: Path, *, asset_key: str | None = None) -> Iterator[dict[str, Any]]:
++    pattern = None
++    if asset_key is not None:
++        encoded_values = sorted(
++            {
++                json.dumps(asset_key, ensure_ascii=False).encode("utf-8"),
++                json.dumps(asset_key, ensure_ascii=True).encode("utf-8"),
++            }
++        )
++        alternatives = b"|".join(re.escape(value) for value in encoded_values)
++        pattern = re.compile(rb'"asset_key"\s*:\s*(?:' + alternatives + rb")")
++    try:
++        with gzip.open(path, mode="rb") as stream:
++            stream.readline()
++            if pattern is None:
++                for line in stream:
++                    row = json.loads(line)
++                    if isinstance(row, dict):
++                        yield row
++            else:
++                buffer = bytearray()
++                while chunk := stream.read(1024 * 1024):
++                    buffer.extend(chunk)
++                    complete_length = buffer.rfind(b"\n") + 1
++                    if complete_length == 0:
++                        continue
++                    complete = buffer[:complete_length]
++                    offset = 0
++                    while match := pattern.search(complete, offset):
++                        row_start = complete.rfind(b"\n", 0, match.start()) + 1
++                        row_end = complete.find(b"\n", match.end())
++                        row = json.loads(complete[row_start:row_end])
++                        if isinstance(row, dict):
++                            yield row
++                        offset = row_end + 1
++                    del buffer[:complete_length]
++    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as exc:
++        raise DataIntegrityError(f"invalid provenance sidecar content: {exc}") from exc
++
++
++def _validate_row(value: object, seen_keys: set[str]) -> None:
++    if not isinstance(value, dict) or value.get("record_type") not in {"key", "legacy_only"}:
++        raise DataIntegrityError("invalid provenance sidecar record")
++    normalized_key = value.get("normalized_key")
++    if not isinstance(normalized_key, str) or not normalized_key or normalized_key in seen_keys:
++        raise DataIntegrityError("missing or duplicate provenance sidecar normalized_key")
++    seen_keys.add(normalized_key)
++    if value["record_type"] == "key":
++        literal_keys = value.get("literal_keys")
++        if not isinstance(literal_keys, list) or not all(
++            isinstance(item, str) for item in literal_keys
++        ):
++            raise DataIntegrityError("provenance sidecar key record lacks literal_keys")
++    else:
++        asset_keys = value.get("asset_keys")
++        if not isinstance(asset_keys, list) or not all(
++            isinstance(item, str) for item in asset_keys
++        ):
++            raise DataIntegrityError("provenance sidecar legacy record lacks asset_keys")
++    outputs = value.get("output_pronunciations")
++    unknown = value.get("unknown_outputs")
++    if not isinstance(outputs, list) or not isinstance(unknown, list):
++        raise DataIntegrityError("invalid provenance sidecar pronunciation collections")
++    if not isinstance(value.get("initial_disposition"), str) or not isinstance(
++        value.get("final_disposition"), str
++    ):
++        raise DataIntegrityError("provenance sidecar record lacks disposition")
++    if not isinstance(value.get("output_has_pronunciation"), bool):
++        raise DataIntegrityError("provenance sidecar record lacks coverage status")
++    if value["output_has_pronunciation"] != bool(outputs):
++        raise DataIntegrityError("provenance sidecar coverage status disagrees with records")
++    for output in outputs:
++        if (
++            not isinstance(output, dict)
++            or not isinstance(output.get("kokoro_v1"), str)
++            or not isinstance(output.get("asset_variants"), list)
++            or not isinstance(output.get("source_references"), list)
++            or not all(isinstance(item, dict) for item in output["source_references"])
++        ):
++            raise DataIntegrityError("invalid provenance sidecar pronunciation record")
++        for variant in output["asset_variants"]:
++            if (
++                not isinstance(variant, dict)
++                or not isinstance(variant.get("asset_key"), str)
++                or not isinstance(variant.get("selectors"), list)
++                or not all(isinstance(selector, str) for selector in variant["selectors"])
++            ):
++                raise DataIntegrityError("invalid provenance sidecar asset variant")
++    for item in unknown:
++        if not isinstance(item, dict) or not isinstance(item.get("reason"), str):
++            raise DataIntegrityError("invalid unknown provenance sidecar record")
++
++
++def _sha256(path: Path) -> str:
++    digest = hashlib.sha256()
++    with path.open("rb") as handle:
++        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
+diff --git a/lexphon/store.py b/lexphon/store.py
+index ba9eb71..34b74eb 100644
+--- a/lexphon/store.py
++++ b/lexphon/store.py
+@@ -14,8 +14,14 @@ from typing import Any
+
+ import g2lex
+
+-from .catalog import _ID_RE, CatalogArtifact
+-from .errors import DataDownloadError, DataIntegrityError, LexiconNotInstalledError
++from .catalog import (
++    _ID_RE,
++    _PROVENANCE_SIDECAR_KIND,
++    CatalogArtifact,
++    _validate_provenance_sidecar,
++)
++from .errors import CatalogError, DataDownloadError, DataIntegrityError, LexiconNotInstalledError
++from .provenance import verify_provenance_sidecar
+
+ _DATA_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+@@ -156,6 +162,12 @@ class DataStore:
+         manifest_name = self._safe_filename(artifact.manifest.get("name"), "manifest")
+         asset_path = version_dir / asset_name
+         manifest_path = version_dir / manifest_name
++        provenance_descriptor = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        provenance_name = (
++            self._safe_filename(provenance_descriptor.get("name"), "provenance sidecar")
++            if provenance_descriptor is not None
++            else None
++        )
+         index = self._read_index()
+         existing = index["artifacts"].get(artifact.id)
+         if isinstance(existing, dict) and existing.get("data_version") == data_version:
+@@ -210,6 +222,21 @@ class DataStore:
+             self._verify_asset(artifact, staged_asset)
+             self._verify_manifest_agreement(artifact, manifest)
+             self._verify_g2lex(artifact, staged_asset)
++            if provenance_descriptor is not None and provenance_name is not None:
++                staged_provenance = stage / provenance_name
++                _download(
++                    str(provenance_descriptor["url"]),
++                    staged_provenance,
++                    artifact=artifact,
++                    resource="provenance sidecar",
++                )
++                verify_provenance_sidecar(
++                    staged_provenance,
++                    provenance_descriptor,
++                    identifier=artifact.id,
++                    asset_name=asset_name,
++                    asset_sha256=str(artifact.asset["sha256"]),
++                )
+             os.replace(stage, version_dir)
+             stage = Path()
+             self._register(artifact, asset_path, manifest_path)
+@@ -301,6 +328,56 @@ class DataStore:
+                         f"catalog and manifest {key} disagree for {artifact.id}"
+                     )
+
++        self._verify_provenance_sidecar_agreement(artifact, manifest)
++
++    def _verify_provenance_sidecar_agreement(
++        self, artifact: CatalogArtifact, manifest: dict[str, Any]
++    ) -> None:
++        raw_sidecars = manifest.get("sidecars", {})
++        if not isinstance(raw_sidecars, dict) or any(
++            not isinstance(kind, str) or not isinstance(descriptor, dict)
++            for kind, descriptor in raw_sidecars.items()
++        ):
++            raise DataIntegrityError(f"invalid sidecars object for {artifact.id}")
++        manifest_sidecar = raw_sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        catalog_sidecar = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        if manifest_sidecar is None and catalog_sidecar is None:
++            return
++        if manifest_sidecar is None or catalog_sidecar is None:
++            raise DataIntegrityError(
++                f"catalog and manifest provenance sidecars disagree for {artifact.id}"
++            )
++        try:
++            _validate_provenance_sidecar(
++                manifest_sidecar,
++                label=f"manifest sidecar {_PROVENANCE_SIDECAR_KIND}",
++                identifier=artifact.id,
++                asset=artifact.asset,
++                require_url=False,
++            )
++        except CatalogError as exc:
++            raise DataIntegrityError(str(exc)) from exc
++        for key in (
++            "kind",
++            "schema_version",
++            "format",
++            "name",
++            "sha256",
++            "size",
++            "asset_id",
++            "asset_name",
++            "asset_sha256",
++            "record_count",
++            "pronunciation_coverage_count",
++            "inventory_key_count",
++            "legacy_only_key_count",
++            "legacy_only_asset_key_count",
++        ):
++            if manifest_sidecar.get(key) != catalog_sidecar.get(key):
++                raise DataIntegrityError(
++                    f"catalog and manifest provenance sidecar {key} disagree for {artifact.id}"
++                )
++
+     def _verify_g2lex(self, artifact: CatalogArtifact, asset_path: Path) -> None:
+         try:
+             with g2lex.open(asset_path) as lexicon:
+@@ -337,6 +414,16 @@ class DataStore:
+             self._verify_asset(artifact, asset_path)
+             self._verify_manifest_agreement(artifact, manifest)
+             self._verify_g2lex(artifact, asset_path)
++            provenance = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
++            if provenance is not None:
++                provenance_path = asset_path.parent / str(provenance["name"])
++                verify_provenance_sidecar(
++                    provenance_path,
++                    provenance,
++                    identifier=artifact.id,
++                    asset_name=asset_path.name,
++                    asset_sha256=str(artifact.asset["sha256"]),
++                )
+         except (DataIntegrityError, OSError):
+             return False
+         return True
+@@ -359,6 +446,13 @@ class DataStore:
+             "asset_size": artifact.asset["size"],
+             "manifest_sha256": artifact.manifest["sha256"],
+         }
++        if artifact.sidecars:
++            metadata["sidecars"] = artifact.sidecars
++            provenance = artifact.sidecars.get(_PROVENANCE_SIDECAR_KIND)
++            if provenance is not None:
++                metadata["provenance_sidecar_path"] = str(
++                    (asset_path.parent / str(provenance["name"])).relative_to(self.root)
++                )
+         if artifact.asset.get("logical_sha256"):
+             metadata["logical_sha256"] = artifact.asset["logical_sha256"]
+         artifacts[artifact.id] = metadata
+@@ -376,6 +470,31 @@ class DataStore:
+             )
+         return value
+
++    def provenance_sidecar(self, identifier: str) -> tuple[Path, dict[str, Any]] | None:
++        metadata = self.metadata(identifier)
++        sidecars = metadata.get("sidecars", {})
++        if not isinstance(sidecars, dict):
++            raise DataIntegrityError(
++                f"invalid sidecars metadata for installed lexicon {identifier}"
++            )
++        descriptor = sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        if descriptor is None:
++            return None
++        if not isinstance(descriptor, dict):
++            raise DataIntegrityError(
++                f"invalid provenance metadata for installed lexicon {identifier}"
++            )
++        data_version = metadata.get("data_version")
++        if not isinstance(data_version, str):
++            raise DataIntegrityError(f"missing data version for installed lexicon {identifier}")
++        path = self._local_path(metadata.get("provenance_sidecar_path"), identifier)
++        expected = self._version_dir(identifier, data_version) / self._safe_filename(
++            descriptor.get("name"), "provenance sidecar"
++        )
++        if path != expected or not path.is_file():
++            raise DataIntegrityError(f"installed provenance sidecar is missing for {identifier}")
++        return path, descriptor
++
+     def path(self, identifier: str) -> Path:
+         metadata = self.metadata(identifier)
+         path = self._local_path(metadata.get("asset_path"), identifier)
+@@ -385,7 +504,85 @@ class DataStore:
+             )
+         return path
+
+-    def verify(self, identifier: str) -> bool:
++    def _verify_installed_provenance_sidecar(
++        self,
++        metadata: dict[str, Any],
++        manifest: dict[str, Any],
++        asset_path: Path,
++        *,
++        validate_records: bool = True,
++    ) -> None:
++        raw_catalog_sidecars = metadata.get("sidecars", {})
++        raw_manifest_sidecars = manifest.get("sidecars", {})
++        if not isinstance(raw_catalog_sidecars, dict) or not isinstance(
++            raw_manifest_sidecars, dict
++        ):
++            raise DataIntegrityError("invalid installed provenance sidecars metadata")
++        catalog_sidecar = raw_catalog_sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        manifest_sidecar = raw_manifest_sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        if catalog_sidecar is None and manifest_sidecar is None:
++            if "provenance_sidecar_path" in metadata:
++                raise DataIntegrityError("installed provenance sidecar path has no descriptor")
++            return
++        if not isinstance(catalog_sidecar, dict) or not isinstance(manifest_sidecar, dict):
++            raise DataIntegrityError("catalog and manifest provenance sidecars disagree")
++        try:
++            _validate_provenance_sidecar(
++                catalog_sidecar,
++                label="installed provenance sidecar",
++                identifier=str(metadata.get("id")),
++                asset={"name": asset_path.name, "sha256": metadata.get("asset_sha256")},
++                require_url=False,
++            )
++            _validate_provenance_sidecar(
++                manifest_sidecar,
++                label="manifest provenance sidecar",
++                identifier=str(metadata.get("id")),
++                asset={"name": asset_path.name, "sha256": metadata.get("asset_sha256")},
++                require_url=False,
++            )
++        except CatalogError as exc:
++            raise DataIntegrityError(str(exc)) from exc
++        for key in (
++            "kind",
++            "schema_version",
++            "format",
++            "name",
++            "sha256",
++            "size",
++            "asset_id",
++            "asset_name",
++            "asset_sha256",
++            "record_count",
++            "pronunciation_coverage_count",
++            "inventory_key_count",
++            "legacy_only_key_count",
++            "legacy_only_asset_key_count",
++        ):
++            if catalog_sidecar.get(key) != manifest_sidecar.get(key):
++                raise DataIntegrityError(f"installed provenance sidecar {key} mismatch")
++        data_version = metadata.get("data_version")
++        if not isinstance(data_version, str):
++            raise DataIntegrityError("missing data version for installed provenance sidecar")
++        version_dir = self._version_dir(str(metadata.get("id")), data_version)
++        name = self._safe_filename(catalog_sidecar.get("name"), "provenance sidecar")
++        expected_path = version_dir / name
++        relative_path = metadata.get("provenance_sidecar_path")
++        if (
++            not isinstance(relative_path, str)
++            or self._local_path(relative_path, str(metadata.get("id"))) != expected_path
++        ):
++            raise DataIntegrityError("installed provenance sidecar path mismatch")
++        verify_provenance_sidecar(
++            expected_path,
++            catalog_sidecar,
++            identifier=str(metadata.get("id")),
++            asset_name=asset_path.name,
++            asset_sha256=str(metadata.get("asset_sha256")),
++            validate_records=validate_records,
++        )
++
++    def _verify(self, identifier: str, *, verify_provenance_structure: bool) -> bool:
+         metadata = self.metadata(identifier)
+         try:
+             asset = self._local_path(metadata.get("asset_path"), identifier)
+@@ -396,12 +593,27 @@ class DataStore:
+                 "manifest_sha256"
+             ):
+                 return False
++            manifest_value = json.loads(manifest.read_text(encoding="utf-8"))
++            if not isinstance(manifest_value, dict):
++                return False
++            self._verify_installed_provenance_sidecar(
++                metadata,
++                manifest_value,
++                asset,
++                validate_records=verify_provenance_structure,
++            )
+             with g2lex.open(asset) as lexicon:
+                 len(lexicon)
+-        except (DataIntegrityError, OSError, ValueError, g2lex.LexiconFormatError):
++        except (CatalogError, DataIntegrityError, OSError, ValueError, g2lex.LexiconFormatError):
+             return False
+         return True
+
++    def verify(self, identifier: str) -> bool:
++        return self._verify(identifier, verify_provenance_structure=True)
++
++    def _verify_for_provenance_inspection(self, identifier: str) -> bool:
++        return self._verify(identifier, verify_provenance_structure=False)
++
+     def remove(self, identifier: str) -> None:
+         index = self._read_index()
+         metadata = index["artifacts"].get(identifier)
+@@ -421,6 +633,25 @@ class DataStore:
+             )
+         self._safe_filename(asset_path.name, "asset")
+         self._safe_filename(manifest_path.name, "manifest")
++        sidecars = metadata.get("sidecars", {})
++        if not isinstance(sidecars, dict):
++            raise DataIntegrityError(
++                f"invalid sidecars metadata for installed lexicon {identifier}"
++            )
++        provenance = sidecars.get(_PROVENANCE_SIDECAR_KIND)
++        if provenance is not None:
++            if not isinstance(provenance, dict):
++                raise DataIntegrityError(
++                    f"invalid provenance metadata for installed lexicon {identifier}"
++                )
++            sidecar_name = self._safe_filename(provenance.get("name"), "provenance sidecar")
++            sidecar_path = self._local_path(metadata.get("provenance_sidecar_path"), identifier)
++            if sidecar_path != version_dir / sidecar_name:
++                raise DataIntegrityError(
++                    f"installed provenance sidecar path does not match data version for {identifier}"
++                )
++        elif "provenance_sidecar_path" in metadata:
++            raise DataIntegrityError(f"provenance sidecar path has no descriptor for {identifier}")
+         if version_dir.exists():
+             if not version_dir.is_dir():
+                 raise DataIntegrityError(
+diff --git a/tests/test_provenance_catalog.py b/tests/test_provenance_catalog.py
+new file mode 100644
+index 0000000..1db8b47
+--- /dev/null
++++ b/tests/test_provenance_catalog.py
+@@ -0,0 +1,136 @@
++from __future__ import annotations
++
++from copy import deepcopy
++from typing import Any
++
++import pytest
++
++from lexphon.catalog import CatalogArtifact
++from lexphon.errors import CatalogError, DataIntegrityError
++from lexphon.store import DataStore
++
++ASSET_ID = "en-us:gold-expanded"
++ASSET_NAME = "g2lex-en-us-gold-expanded.g2lex"
++ASSET_SHA256 = "a" * 64
++
++
++def _descriptor() -> dict[str, Any]:
++    return {
++        "kind": "pronunciation-provenance",
++        "schema_version": 1,
++        "format": "jsonl+gzip",
++        "name": "g2lex-en-us-gold-expanded.pronunciation-provenance.jsonl.gz",
++        "url": "https://example.test/release/provenance.jsonl.gz",
++        "sha256": "b" * 64,
++        "size": 123,
++        "asset_id": ASSET_ID,
++        "asset_name": ASSET_NAME,
++        "asset_sha256": ASSET_SHA256,
++        "record_count": 4,
++        "pronunciation_coverage_count": 3,
++    }
++
++
++def _artifact(sidecars: object = None) -> CatalogArtifact:
++    value: dict[str, Any] = {
++        "id": ASSET_ID,
++        "language": "en-US",
++        "name": "gold-expanded",
++        "kind": "pronunciation",
++        "phoneme_encoding": "kokoro-v1",
++        "data_version": "test-1",
++        "release_tag": "data-test-1",
++        "manifest": {
++            "name": "manifest.json",
++            "url": "https://example.test/release/manifest.json",
++            "sha256": "c" * 64,
++        },
++        "asset": {
++            "name": ASSET_NAME,
++            "url": "https://example.test/release/asset.g2lex",
++            "sha256": ASSET_SHA256,
++            "size": 456,
++            "format": "g2lex",
++        },
++        "source": {},
++    }
++    if sidecars is not None:
++        value["sidecars"] = sidecars
++    return CatalogArtifact.from_dict(value)
++
++
++def _manifest_sidecar(descriptor: dict[str, Any] | None = None) -> dict[str, Any]:
++    value = _descriptor() if descriptor is None else deepcopy(descriptor)
++    value.pop("url", None)
++    value["path"] = value["name"]
++    return value
++
++
++def test_catalog_parses_versioned_provenance_reference_and_legacy_absence() -> None:
++    artifact = _artifact({"pronunciation-provenance": _descriptor()})
++
++    assert artifact.sidecars["pronunciation-provenance"]["format"] == "jsonl+gzip"
++    assert _artifact().sidecars == {}
++
++
++@pytest.mark.parametrize(
++    ("field", "replacement"),
++    [
++        ("schema_version", 2),
++        ("format", "json"),
++        ("name", "../escape.gz"),
++        ("sha256", "not-a-hash"),
++        ("size", 0),
++        ("asset_id", "en-us:other"),
++        ("asset_name", "other.g2lex"),
++        ("asset_sha256", "d" * 64),
++    ],
++)
++def test_catalog_rejects_invalid_provenance_reference(field: str, replacement: object) -> None:
++    descriptor = _descriptor()
++    descriptor[field] = replacement
++
++    with pytest.raises(CatalogError):
++        _artifact({"pronunciation-provenance": descriptor})
++
++
++def test_manifest_must_agree_with_catalog_provenance_reference(tmp_path) -> None:
++    artifact = _artifact({"pronunciation-provenance": _descriptor()})
++    store = DataStore(tmp_path)
++
++    store._verify_provenance_sidecar_agreement(
++        artifact,
++        {"sidecars": {"pronunciation-provenance": _manifest_sidecar()}},
++    )
++
++    changed = _manifest_sidecar()
++    changed["sha256"] = "d" * 64
++    with pytest.raises(DataIntegrityError, match="sha256 disagree"):
++        store._verify_provenance_sidecar_agreement(
++            artifact,
++            {"sidecars": {"pronunciation-provenance": changed}},
++        )
++
++
++def test_manifest_and_catalog_must_both_advertise_provenance(tmp_path) -> None:
++    store = DataStore(tmp_path)
++
++    with pytest.raises(DataIntegrityError, match="sidecars disagree"):
++        store._verify_provenance_sidecar_agreement(
++            _artifact({"pronunciation-provenance": _descriptor()}),
++            {"sidecars": {}},
++        )
++
++    store._verify_provenance_sidecar_agreement(_artifact(), {"id": ASSET_ID})
++
++
++def test_manifest_rejects_provenance_bound_to_other_asset(tmp_path) -> None:
++    artifact = _artifact({"pronunciation-provenance": _descriptor()})
++    sidecar = _manifest_sidecar()
++    sidecar["asset_sha256"] = "d" * 64
++
++    with pytest.raises(DataIntegrityError, match="asset_sha256"):
++        DataStore(tmp_path)._verify_provenance_sidecar_agreement(
++            artifact,
++            {"sidecars": {"pronunciation-provenance": sidecar}},
++        )
+diff --git a/tests/test_provenance_install.py b/tests/test_provenance_install.py
+new file mode 100644
+index 0000000..2e9acea
+--- /dev/null
++++ b/tests/test_provenance_install.py
+@@ -0,0 +1,552 @@
++from __future__ import annotations
++
++import gzip
++import hashlib
++import json
++from pathlib import Path
++from typing import Any
++
++import g2lex
++import pytest
++
++from lexphon.catalog import CatalogArtifact
++from lexphon.cli import main
++from lexphon.errors import DataDownloadError, DataIntegrityError
++from lexphon.inspection import inspect_provenance
++from lexphon.store import DataStore
++
++
++def _sidecar_bytes(
++    asset_id: str,
++    asset_name: str,
++    asset_sha256: str,
++    *,
++    row: dict[str, Any] | None = None,
++) -> bytes:
++    if row is None:
++        row = {
++            "record_type": "key",
++            "normalized_key": "example",
++            "literal_keys": ["example"],
++            "initial_disposition": "eligible_us_tagged_ipa",
++            "final_disposition": "existing",
++            "output_has_pronunciation": True,
++            "output_pronunciations": [
++                {
++                    "kokoro_v1": "ˈɪɡzæmpəl",
++                    "asset_variants": [{"asset_key": "example", "selectors": ["DEFAULT"]}],
++                    "source_references": [],
++                    "provenance_status": "unknown",
++                }
++            ],
++            "unknown_outputs": [],
++        }
++    outputs = row["output_pronunciations"]
++    is_key = row["record_type"] == "key"
++    asset_keys = row.get("asset_keys", [])
++    header = {
++        "record_type": "metadata",
++        "schema_version": 1,
++        "kind": "pronunciation-provenance",
++        "asset_id": asset_id,
++        "asset_name": asset_name,
++        "asset_sha256": asset_sha256,
++        "record_count": 1,
++        "pronunciation_coverage_count": int(bool(outputs)),
++        "inventory_key_count": int(is_key),
++        "legacy_only_key_count": int(not is_key),
++        "legacy_only_asset_key_count": len(asset_keys),
++    }
++    lines = b"".join(
++        (json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
++        for item in (header, row)
++    )
++    return gzip.compress(lines, mtime=0)
++
++
++def _make_artifact(
++    root: Path,
++    data_version: str,
++    *,
++    sidecar_bytes: bytes | None = None,
++    missing_sidecar: bool = False,
++    identifier: str = "en-us:gold-expanded",
++    asset_jsonl: str | None = None,
++) -> CatalogArtifact:
++    release = root / data_version
++    release.mkdir(parents=True)
++    lexicon_name = identifier.split(":", 1)[1]
++    asset_name = f"{lexicon_name}.g2lex"
++    asset_source = release / "asset.jsonl"
++    asset_source.write_text(
++        asset_jsonl
++        if asset_jsonl is not None
++        else '{"word":"example","kind":"scalar","value":"ˈɪɡzæmpəl"}\n',
++        encoding="utf-8",
++    )
++    asset_path = release / asset_name
++    g2lex.pack_file(
++        asset_source,
++        asset_path,
++        input_format="jsonl",
++        source_id="test-gold",
++        metadata={"pronunciation_alphabet": "kokoro-v1"},
++    )
++    asset_sha256 = hashlib.sha256(asset_path.read_bytes()).hexdigest()
++    asset_size = asset_path.stat().st_size
++    sidecars: dict[str, dict[str, Any]] = {}
++    manifest_sidecars: dict[str, dict[str, Any]] = {}
++    if sidecar_bytes is not None:
++        sidecar_name = f"{lexicon_name}.pronunciation-provenance.jsonl.gz"
++        sidecar_path = release / sidecar_name
++        if not missing_sidecar:
++            sidecar_path.write_bytes(sidecar_bytes)
++        descriptor: dict[str, Any] = {
++            "kind": "pronunciation-provenance",
++            "schema_version": 1,
++            "format": "jsonl+gzip",
++            "name": sidecar_name,
++            "path": sidecar_name,
++            "url": (release / "missing.jsonl.gz").as_uri()
++            if missing_sidecar
++            else sidecar_path.as_uri(),
++            "sha256": hashlib.sha256(sidecar_bytes).hexdigest(),
++            "size": len(sidecar_bytes),
++            "asset_id": identifier,
++            "asset_name": asset_name,
++            "asset_sha256": asset_sha256,
++            "record_count": 1,
++            "pronunciation_coverage_count": 1,
++            "inventory_key_count": 1,
++            "legacy_only_key_count": 0,
++            "legacy_only_asset_key_count": 0,
++        }
++        manifest_descriptor = dict(descriptor)
++        manifest_descriptor.pop("url")
++        manifest_sidecars["pronunciation-provenance"] = manifest_descriptor
++        sidecars["pronunciation-provenance"] = descriptor
++
++    manifest_path = release / "manifest.json"
++    manifest: dict[str, Any] = {
++        "manifest_version": 1,
++        "contract_version": 1,
++        "id": identifier,
++        "language": "en-US",
++        "name": lexicon_name,
++        "display_name": "English US gold expanded",
++        "kind": "pronunciation",
++        "phoneme_encoding": "kokoro-v1",
++        "data_version": data_version,
++        "asset": {"name": asset_name, "sha256": asset_sha256, "size": asset_size},
++    }
++    if manifest_sidecars:
++        manifest["sidecars"] = manifest_sidecars
++    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
++    manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
++    value: dict[str, Any] = {
++        "id": identifier,
++        "language": "en-US",
++        "name": lexicon_name,
++        "display_name": "English US gold expanded",
++        "kind": "pronunciation",
++        "phoneme_encoding": "kokoro-v1",
++        "data_version": data_version,
++        "release_tag": f"data-{data_version}",
++        "manifest": {
++            "name": manifest_path.name,
++            "url": manifest_path.as_uri(),
++            "sha256": manifest_sha256,
++            "size": manifest_path.stat().st_size,
++        },
++        "asset": {
++            "name": asset_name,
++            "url": asset_path.as_uri(),
++            "sha256": asset_sha256,
++            "size": asset_size,
++            "format": "g2lex",
++        },
++        "source": {},
++    }
++    if sidecars:
++        value["sidecars"] = sidecars
++    return CatalogArtifact.from_dict(value)
++
++
++def _rewrite_sidecar(artifact: CatalogArtifact, release: Path, payload: bytes) -> Path:
++    descriptor = artifact.sidecars["pronunciation-provenance"]
++    sidecar_path = release / str(descriptor["name"])
++    sidecar_path.write_bytes(payload)
++    descriptor["sha256"] = hashlib.sha256(payload).hexdigest()
++    descriptor["size"] = len(payload)
++    manifest_path = release / "manifest.json"
++    manifest = json.loads(manifest_path.read_text())
++    manifest_descriptor = manifest["sidecars"]["pronunciation-provenance"]
++    manifest_descriptor["sha256"] = descriptor["sha256"]
++    manifest_descriptor["size"] = descriptor["size"]
++    manifest_path.write_text(json.dumps(manifest))
++    artifact.manifest["sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
++    artifact.manifest["size"] = manifest_path.stat().st_size
++    return sidecar_path
++
++
++def test_install_downloads_and_activates_bound_provenance_sidecar(tmp_path: Path) -> None:
++    artifact = _make_artifact(
++        tmp_path,
++        "sidecar-valid",
++        sidecar_bytes=_sidecar_bytes("en-us:gold-expanded", "gold-expanded.g2lex", "0" * 64),
++    )
++    release = tmp_path / "sidecar-valid"
++    asset_path = release / "gold-expanded.g2lex"
++    payload = _sidecar_bytes(artifact.id, asset_path.name, str(artifact.asset["sha256"]))
++    sidecar_path = _rewrite_sidecar(artifact, release, payload)
++
++    store = DataStore(tmp_path / "store")
++    installed_asset = store.install(artifact)
++
++    assert installed_asset.is_file()
++    assert (installed_asset.parent / sidecar_path.name).read_bytes() == payload
++    assert (
++        store.metadata(artifact.id)["sidecars"]["pronunciation-provenance"]["sha256"]
++        == (artifact.sidecars["pronunciation-provenance"]["sha256"])
++    )
++
++
++@pytest.mark.parametrize(("field", "replacement"), [("sha256", "0" * 64), ("size", 999)])
++def test_install_rejects_sidecar_digest_or_size_mismatch(
++    tmp_path: Path, field: str, replacement: object
++) -> None:
++    artifact = _make_artifact(
++        tmp_path,
++        "bad-descriptor",
++        sidecar_bytes=_sidecar_bytes("en-us:gold-expanded", "gold-expanded.g2lex", "0" * 64),
++    )
++    release = tmp_path / "bad-descriptor"
++    asset_path = release / "gold-expanded.g2lex"
++    payload = _sidecar_bytes(artifact.id, asset_path.name, str(artifact.asset["sha256"]))
++    _rewrite_sidecar(artifact, release, payload)
++    descriptor = artifact.sidecars["pronunciation-provenance"]
++    descriptor[field] = replacement
++    manifest_path = release / "manifest.json"
++    manifest = json.loads(manifest_path.read_text())
++    manifest["sidecars"]["pronunciation-provenance"][field] = replacement
++    manifest_path.write_text(json.dumps(manifest))
++    artifact.manifest["sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
++    artifact.manifest["size"] = manifest_path.stat().st_size
++
++    with pytest.raises(DataIntegrityError, match="sidecar"):
++        DataStore(tmp_path / "store").install(artifact)
++
++
++def test_install_rejects_sidecar_header_bound_to_another_asset(tmp_path: Path) -> None:
++    artifact = _make_artifact(
++        tmp_path,
++        "wrong-binding",
++        sidecar_bytes=_sidecar_bytes("en-us:gold-expanded", "gold-expanded.g2lex", "0" * 64),
++    )
++
++    with pytest.raises(DataIntegrityError, match="exact asset"):
++        DataStore(tmp_path / "store").install(artifact)
++
++
++def _valid_sidecar_artifact(root: Path, data_version: str) -> tuple[CatalogArtifact, Path, bytes]:
++    artifact = _make_artifact(
++        root,
++        data_version,
++        sidecar_bytes=_sidecar_bytes("en-us:gold-expanded", "gold-expanded.g2lex", "0" * 64),
++    )
++    release = root / data_version
++    asset_path = release / "gold-expanded.g2lex"
++    payload = _sidecar_bytes(artifact.id, asset_path.name, str(artifact.asset["sha256"]))
++    sidecar_path = _rewrite_sidecar(artifact, release, payload)
++    return artifact, sidecar_path, payload
++
++
++def _read_provenance_row() -> dict[str, Any]:
++    return {
++        "record_type": "key",
++        "normalized_key": "read",
++        "literal_keys": ["read"],
++        "initial_disposition": "eligible_us_tagged_ipa",
++        "final_disposition": "existing",
++        "output_has_pronunciation": True,
++        "output_pronunciations": [
++            {
++                "kokoro_v1": "ˈɹid",
++                "asset_variants": [{"asset_key": "read", "selectors": ["DEFAULT", "VERB"]}],
++                "source_references": [{"source_id": "test-source", "original_ipa": "ɹiːd"}],
++                "provenance_status": "recorded",
++            },
++        ],
++        "unknown_outputs": [],
++    }
++
++
++def _read_artifact(root: Path, data_version: str) -> CatalogArtifact:
++    identifier = "en-us:gold-expanded"
++    asset_name = "gold-expanded.g2lex"
++    row = _read_provenance_row()
++    asset_jsonl = (
++        '{"word":"read","kind":"tagged","items":'
++        '[["DEFAULT",["ˈɹid","ˈɹɛd"]],["VERB",["ˈɹid","ˈɹid"]]]}\n'
++    )
++    artifact = _make_artifact(
++        root,
++        data_version,
++        identifier=identifier,
++        asset_jsonl=asset_jsonl,
++        sidecar_bytes=_sidecar_bytes(identifier, asset_name, "0" * 64, row=row),
++    )
++    release = root / data_version
++    payload = _sidecar_bytes(identifier, asset_name, str(artifact.asset["sha256"]), row=row)
++    _rewrite_sidecar(artifact, release, payload)
++    return artifact
++
++
++def test_inspect_provenance_uses_winning_layer_case_alias_and_fallback(tmp_path: Path) -> None:
++    base_source = '{"word":"read","kind":"scalar","value":"ˈɹɛd"}\n'
++    base = _make_artifact(
++        tmp_path,
++        "base-layer",
++        identifier="en-us:base-layer",
++        asset_jsonl=base_source,
++    )
++    artifact = _read_artifact(tmp_path, "provenance-layer")
++    store = DataStore(tmp_path / "store")
++    store.install(base)
++    store.install(artifact)
++
++    winning = inspect_provenance(
++        "Read", language="en-US", lexicons=[base.id, artifact.id], store=store
++    )
++    assert winning is not None
++    assert winning.lexicon_id == base.id
++    assert winning.matched_key == "read"
++    assert winning.variants[0].status == "unavailable"
++
++    inspected = inspect_provenance(
++        "Read", language="en-US", lexicons=[artifact.id], tag="NOUN", store=store
++    )
++    assert inspected is not None
++    assert inspected.lexicon_id == artifact.id
++    assert inspected.selected_tag == "DEFAULT"
++    assert inspected.selected_via == "default"
++    assert [variant.status for variant in inspected.variants] == ["available", "unrecorded"]
++    first = inspected.variants[0]
++    assert first.stored_pronunciation == "ˈɹid"
++    assert first.provenance_status == "recorded"
++    assert first.runtime_pronunciation is None
++    assert first.record is not None
++    assert first.record["output_pronunciation"]["source_references"][0]["original_ipa"] == "ɹiːd"
++
++
++def test_inspect_provenance_reports_duplicate_variant_occurrences_ambiguous(
++    tmp_path: Path,
++) -> None:
++    artifact = _read_artifact(tmp_path, "duplicate-variants")
++    store = DataStore(tmp_path / "store")
++    store.install(artifact)
++
++    inspected = inspect_provenance(
++        "read", language="en-US", lexicons=[artifact.id], tag="VERB", store=store
++    )
++
++    assert inspected is not None
++    assert inspected.selected_tag == "VERB"
++    assert [variant.status for variant in inspected.variants] == ["ambiguous", "ambiguous"]
++    assert [variant.variant_index for variant in inspected.variants] == [0, 1]
++
++
++def test_inspect_provenance_rejects_invalid_installed_sidecar(tmp_path: Path) -> None:
++    artifact = _read_artifact(tmp_path, "invalid-installed-sidecar")
++    store = DataStore(tmp_path / "store")
++    asset = store.install(artifact)
++    sidecar_path = asset.parent / str(artifact.sidecars["pronunciation-provenance"]["name"])
++    sidecar_path.write_bytes(b"not gzip")
++
++    with pytest.raises(DataIntegrityError, match="failed verification"):
++        inspect_provenance("read", language="en-US", lexicons=[artifact.id], store=store)
++
++
++def test_lookup_cli_provenance_uses_layer_order_and_runs_offline(
++    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
++) -> None:
++    base = _make_artifact(
++        tmp_path,
++        "cli-base-layer",
++        identifier="en-us:base-layer",
++        asset_jsonl='{"word":"read","kind":"scalar","value":"ˈɹɛd"}\n',
++    )
++    artifact = _read_artifact(tmp_path, "cli-provenance-layer")
++    store = DataStore(tmp_path / "store")
++    store.install(base)
++    store.install(artifact)
++
++    def reject_network(*_args: object, **_kwargs: object) -> None:
++        raise AssertionError("provenance CLI attempted network access")
++
++    monkeypatch.setattr("urllib.request.urlopen", reject_network)
++    result = main(
++        [
++            "lookup",
++            "--language",
++            "en-US",
++            "--lexicon",
++            base.id,
++            "--lexicon",
++            artifact.id,
++            "--provenance",
++            "--json",
++            "--data-home",
++            str(store.root),
++            "Read",
++        ]
++    )
++    assert result == 0
++    payload = json.loads(capsys.readouterr().out)
++    assert payload["lexicon_id"] == base.id
++    assert payload["provenance"]["variants"][0]["status"] == "unavailable"
++
++    result = main(
++        [
++            "lookup",
++            "--language",
++            "en-US",
++            "--lexicon",
++            artifact.id,
++            "--tag",
++            "NOUN",
++            "--provenance",
++            "--json",
++            "--data-home",
++            str(store.root),
++            "Read",
++        ]
++    )
++    assert result == 0
++    payload = json.loads(capsys.readouterr().out)
++    assert payload["provenance"]["selected_tag"] == "DEFAULT"
++    assert payload["provenance"]["variants"][0]["status"] == "available"
++    assert payload["provenance"]["variants"][0]["runtime_pronunciation"] is None
++
++    result = main(
++        [
++            "lookup",
++            "--language",
++            "en-US",
++            "--lexicon",
++            artifact.id,
++            "--provenance",
++            "--data-home",
++            str(store.root),
++            "Read",
++        ]
++    )
++    assert result == 0
++    human = capsys.readouterr().out
++    assert "stored_pronunciation: ˈɹid" in human
++    assert "runtime_pronunciation: <not transformed>" in human
++    assert '"original_ipa": "ɹiːd"' in human
++
++
++def test_lookup_cli_reports_invalid_provenance_metadata(
++    tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    artifact = _read_artifact(tmp_path, "cli-invalid-sidecar")
++    store = DataStore(tmp_path / "store")
++    asset = store.install(artifact)
++    sidecar_path = asset.parent / str(artifact.sidecars["pronunciation-provenance"]["name"])
++    sidecar_path.write_bytes(b"not gzip")
++
++    result = main(
++        [
++            "lookup",
++            "--language",
++            "en-US",
++            "--lexicon",
++            artifact.id,
++            "--provenance",
++            "--data-home",
++            str(store.root),
++            "read",
++        ]
++    )
++
++    assert result == 2
++    assert "failed verification" in capsys.readouterr().err
++
++
++def test_invalid_sidecar_does_not_activate_partial_install(tmp_path: Path) -> None:
++    good = _make_artifact(tmp_path, "legacy-active")
++    store = DataStore(tmp_path / "store")
++    old_asset = store.install(good)
++
++    bad = _make_artifact(tmp_path, "bad-sidecar", sidecar_bytes=b"not gzip")
++    with pytest.raises(DataIntegrityError, match="sidecar"):
++        store.install(bad)
++
++    assert store.path(good.id) == old_asset
++    assert store.verify(good.id)
++    assert not list(store.assets_root.glob(".install-*"))
++
++
++def test_missing_advertised_sidecar_fails_without_replacing_active_install(tmp_path: Path) -> None:
++    store = DataStore(tmp_path / "store")
++    old_artifact = _make_artifact(tmp_path, "old-active")
++    old_asset = store.install(old_artifact)
++    new_artifact = _make_artifact(
++        tmp_path,
++        "missing-sidecar",
++        sidecar_bytes=_sidecar_bytes(
++            "en-us:gold-expanded", "gold-expanded.g2lex", str(old_artifact.asset["sha256"])
++        ),
++        missing_sidecar=True,
++    )
++
++    with pytest.raises(DataDownloadError):
++        store.install(new_artifact)
++
++    assert store.path(old_artifact.id) == old_asset
++    assert store.verify(old_artifact.id)
++    assert not list(store.assets_root.glob(".install-*"))
++
++
++def test_upgrade_verify_and_remove_sidecar_offline(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    store = DataStore(tmp_path / "store")
++    old_artifact = _make_artifact(tmp_path, "before-sidecar")
++    old_asset = store.install(old_artifact)
++    artifact, sidecar_source, _ = _valid_sidecar_artifact(tmp_path, "after-sidecar")
++
++    new_asset = store.install(artifact)
++    assert new_asset != old_asset
++    assert store.verify(artifact.id)
++    assert store.metadata(artifact.id)["provenance_sidecar_path"] == str(
++        (new_asset.parent / sidecar_source.name).relative_to(store.root)
++    )
++
++    def reject_network(*_args: object, **_kwargs: object) -> None:
++        raise AssertionError("local store operation attempted network access")
++
++    monkeypatch.setattr("urllib.request.urlopen", reject_network)
++    assert store.verify(artifact.id)
++    installed_sidecar = store._local_path(
++        store.metadata(artifact.id)["provenance_sidecar_path"], artifact.id
++    )
++    store.remove(artifact.id)
++
++    assert not new_asset.parent.exists()
++    assert not installed_sidecar.exists()
++    assert old_asset.exists()
++
++
++def test_verify_detects_a_missing_or_changed_installed_sidecar(tmp_path: Path) -> None:
++    artifact, sidecar_source, _ = _valid_sidecar_artifact(tmp_path, "tampered-sidecar")
++    store = DataStore(tmp_path / "store")
++    asset = store.install(artifact)
++    installed_sidecar = asset.parent / sidecar_source.name
++    data = bytearray(installed_sidecar.read_bytes())
++    data[-1] ^= 0x01
++    installed_sidecar.write_bytes(data)
++
++    assert not store.verify(artifact.id)

@@ -1,0 +1,59 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.2.6
+git_base_ref: 6eaaf5d0ec408497d042a2baaa59048aac1e08ae
+git_base_sha: 6eaaf5d0ec408497d042a2baaa59048aac1e08ae
+git_head_ref: b547183c9e8ca76cb5a4babfec8c9e94ef6495cb
+git_head_sha: b547183c9e8ca76cb5a4babfec8c9e94ef6495cb
+git_object_format: sha1
+include_merges: nontrivial
+entries:
+  - kind: added
+    summary: Added CLI inspection of stored pronunciation variants and display of opaque lexicon encodings
+    status: accepted
+    source_refs:
+      - git:9c82295126df453fe3db5f9adafda8ce8e32537e
+    paths:
+      - README.md
+      - docs/ARCHITECTURE.md
+      - docs/KOKOROG2P_INTEGRATION.md
+      - docs/changelog.md
+      - lexphon/cli.py
+      - lexphon/engine.py
+      - lexphon/inspection.py
+      - lexphon/layers.py
+      - tests/test_mvp.py
+      - tests/test_production.py
+    sources:
+      - git:9c82295126df453fe3db5f9adafda8ce8e32537e
+    prs: []
+    issues: []
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: Added verified pronunciation provenance sidecars and source inspection through the Python API and CLI
+    status: accepted
+    source_refs:
+      - git:b547183c9e8ca76cb5a4babfec8c9e94ef6495cb
+    paths:
+      - README.md
+      - benchmarks/provenance_lookup.py
+      - docs/PRONUNCIATION_PROVENANCE.md
+      - docs/index.md
+      - lexphon/__init__.py
+      - lexphon/catalog.py
+      - lexphon/cli.py
+      - lexphon/errors.py
+      - lexphon/inspection.py
+      - lexphon/provenance.py
+      - lexphon/store.py
+      - tests/test_provenance_catalog.py
+      - tests/test_provenance_install.py
+    sources:
+      - git:b547183c9e8ca76cb5a4babfec8c9e94ef6495cb
+    prs: []
+    issues: []
+    contributors:
+      - "@holgern"

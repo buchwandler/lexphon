@@ -1,0 +1,1228 @@
+ README.md                     |  24 ++++
+ docs/ARCHITECTURE.md          |   4 +
+ docs/KOKOROG2P_INTEGRATION.md |   9 ++
+ docs/changelog.md             |   7 +
+ lexphon/cli.py                | 293 +++++++++++++++++++++++++++++++++++++-
+ lexphon/engine.py             |  67 +++------
+ lexphon/inspection.py         | 318 ++++++++++++++++++++++++++++++++++++++++++
+ lexphon/layers.py             |  65 +++++++++
+ tests/test_mvp.py             |  97 +++++++++++++
+ tests/test_production.py      | 136 ++++++++++++++++++
+ 10 files changed, 968 insertions(+), 52 deletions(-)
+
+diff --git a/README.md b/README.md
+index 9dce967..66c9b67 100644
+--- a/README.md
++++ b/README.md
+@@ -61,6 +61,14 @@ Applications that intentionally need an older `*:gold` application-specific asse
+ Use `--catalog PATH_OR_URL` and `--data-home PATH` for a local release or alternate store. Installation downloads the manifest first, verifies manifest and asset hashes and sizes, checks catalog and manifest identity, opens the G2Lex asset, and atomically activates a complete version. A copied, pre-populated store eliminates Lexphon catalog and lexicon downloads during runtime. Optional providers have separate provisioning requirements.
+ The production German assets are `de-de:gold`, `de-de:crane`, `de-de:espeak`, and `de-de:olaph`. English CMUdict is available as the explicit ARPABET alternative `en-us:cmudict`. LexHint logical IDs use `:lexhint` for the preferred/default asset and `:lexhint-native` for an explicit native-Wiktionary alternative. Native-only languages such as Thai use only the native suffix; English's `en-us:lexhint` and `en-gb:lexhint` use native English Wiktionary.
+
++Lexphon's generic Python `Phonemizer` still returns normalized IPA only. The CLI also provides an encoding-agnostic inspection path for diagnostics:
++
++```bash
++lexphon lookup --language en-US --lexicon en-us:lexhint life
++lexphon phonemize --language en-US --lexicon en-us:gold "A meeting"
++```
++
++`lookup` shows every raw stored G2Lex tag and value. An explicitly selected application-specific asset such as `kokoro-v1` can be displayed unchanged by the CLI, but that does not make its encoding part of the generic Python API or turn it into IPA.
+ Catalog pronunciation encodings are not all generic Phonemizer alphabets. Lexphon can discover, install, and verify application-specific assets such as `kokoro-v1`, but selecting one as a generic Phonemizer layer raises `UnsupportedAlphabetError`. Kokoro vocabulary conversion remains in KokoroG2P.
+
+ Data release versions and the Lexphon Python package version are independent. Pin the data catalog or release during provisioning, and pin the Python dependency separately.
+@@ -74,8 +82,24 @@ lexphon phonemize --language de-DE "Die Leute kommen."
+ lexphon phonemize --language de-DE --lexicon de-de:crane "Die Leute kommen."
+ lexphon phonemize --language de-DE --lexicon de-de:crane --tag DET "die"
+ lexphon phonemize --language en-US --lexicon en-us:cmudict --json "read"
++lexphon lookup --language en-US --lexicon en-us:lexhint life
++lexphon phonemize --language en-US --lexicon en-us:gold "A meeting"
+ ```
+
++The CLI lookup command inspects one installed entry without normalizing it:
++
++```bash
++lexphon lookup --language en-US --lexicon en-us:lexhint life
++```
++
++For an explicitly selected opaque application-specific asset, CLI display preserves the stored strings and identifies the output encoding:
++
++```bash
++lexphon phonemize --language en-US --lexicon en-us:gold "A meeting"
++```
++
++This raw display path is diagnostic only. The Python `Phonemizer` continues to require a source encoding that Lexphon can normalize to IPA.
++
+ JSON output has `schema_version: 2` and contains the rendered IPA plus structured token fields: text, pronunciation, source category, provider, requested language, source encoding, logical lexicon ID, matched key, structured variants, selector tag, known status, punctuation status, and provenance metadata.
+
+ Inline language-control markers recognized in IPA source notation are consumed once at the Lexphon normalization boundary. They are removed from `pronunciation` and each variant pronunciation, while `source_pronunciation` and structured `language_markers` preserve the raw source and marker metadata for diagnostics and optional downstream routing.
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 182a8be..e64da0e 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -56,6 +56,10 @@ The public result alphabet is IPA and every non-null pronunciation is Unicode NF
+
+ Structured tokens preserve the original token, selected pronunciation, source category, logical lexicon, matched key, source encoding, structured variants, selector context, provider and requested language, punctuation state, and pronunciation provenance. `PronunciationToken.pronunciation`, `source_pronunciation`, and `language_markers` derive from the first variant. Unknown words remain explicit when no provider returns a pronunciation.
+
++## Normalization and storage inspection paths
++
++Lexphon has separate normalization and inspection/display paths. The generic Python `Phonemizer` accepts only source encodings that it can normalize to IPA, and its public pronunciation fields remain normalized IPA. Storage inspection is encoding-agnostic and may expose raw values from application-specific assets. The CLI may use that path for diagnostics through `lexphon lookup` or explicitly selected opaque `phonemize` output, but this does not change the `Phonemizer` result alphabet.
++
+ ## KokoroG2P integration
+
+ KokoroG2P should import the Lexphon Python API, not spawn the CLI:
+diff --git a/docs/KOKOROG2P_INTEGRATION.md b/docs/KOKOROG2P_INTEGRATION.md
+index e4688ff..07d621d 100644
+--- a/docs/KOKOROG2P_INTEGRATION.md
++++ b/docs/KOKOROG2P_INTEGRATION.md
+@@ -76,6 +76,15 @@ lexphon data install th:lexhint-native
+
+ Lexphon's data layer may discover, install, and verify `kokoro-v1` assets, but the generic Phonemizer rejects them as unsupported layers. KokoroG2P owns Kokoro vocabulary conversion.
+
++The CLI can inspect that asset without normalization:
++
++```bash
++lexphon lookup --language en-US --lexicon en-us:gold hello
++lexphon phonemize --language en-US --lexicon en-us:gold "A meeting"
++```
++
++These commands display the stored `kokoro-v1` strings unchanged and identify the output encoding. They do not validate Kokoro vocabulary or transform the values. Kokoro-specific semantic interpretation and conversion remain in KokoroG2P; callers using the Python `Phonemizer` still receive `UnsupportedAlphabetError` for this encoding.
++
+ ## German configuration
+
+ German supports `de` and `de-de` aliases and defaults to `de-de:gold`. The application may preserve public names with an alias map:
+diff --git a/docs/changelog.md b/docs/changelog.md
+index b3c1e0a..984dd12 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -1,5 +1,12 @@
+ # Changelog
+
++## [Unreleased]
++
++### Added
++
++- Added `lexphon lookup` for encoding-agnostic inspection of stored G2Lex tags, variants, null selectors, and raw pronunciation values.
++- Added CLI-only opaque pronunciation display with explicit output encoding metadata while preserving the generic Python `Phonemizer` IPA contract.
++
+ ## [v0.2.5] - 2026-09-17
+
+ ### Added
+diff --git a/lexphon/cli.py b/lexphon/cli.py
+index 3d349a6..f5252ef 100644
+--- a/lexphon/cli.py
++++ b/lexphon/cli.py
+@@ -9,7 +9,15 @@ from http import HTTPStatus
+ from . import __version__
+ from .catalog import CatalogArtifact, load_catalog
+ from .engine import Phonemizer
+-from .errors import DataDownloadError, LexphonError
++from .errors import DataDownloadError, LexphonError, UnsupportedAlphabetError
++from .inspection import (
++    LexiconEntryInspection,
++    OpaqueDisplayResolver,
++    RawPhonemizationResult,
++    RawPronunciationToken,
++    inspect_entry,
++)
++from .layers import ensure_normalizable_encoding, open_installed_pronunciation_layer
+ from .profiles import ProfileRegistry
+ from .store import DataStore
+
+@@ -30,7 +38,14 @@ def _build_root_parser() -> argparse.ArgumentParser:
+     )
+     parser.add_argument("--version", action="version", version=__version__)
+     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+-    sub.add_parser("phonemize", help="Phonemize text with installed lexicons and return IPA")
++    sub.add_parser(
++        "phonemize",
++        help="Phonemize text with installed lexicons; normalize generic encodings to IPA",
++    )
++    sub.add_parser(
++        "lookup",
++        help="Inspect one stored G2Lex pronunciation entry",
++    )
+     sub.add_parser(
+         "data",
+         help="Discover, install, inspect, verify, and remove lexicon data",
+@@ -237,10 +252,260 @@ def _languages_main() -> int:
+     return 0
+
+
++def _build_lookup_parser(*, prog: str) -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        prog=prog,
++        description=(
++            "Inspect the exact stored G2Lex value for one word without requiring "
++            "an IPA-normalizable pronunciation encoding."
++        ),
++    )
++    parser.add_argument(
++        "-l",
++        "--language",
++        required=True,
++        metavar="LANGUAGE",
++        help="language profile, for example en-US",
++    )
++    parser.add_argument(
++        "--lexicon",
++        required=True,
++        metavar="ID",
++        help="installed pronunciation lexicon ID",
++    )
++    parser.add_argument(
++        "--tag",
++        help="selector tag to resolve while displaying every stored tag",
++    )
++    parser.add_argument("--json", action="store_true")
++    parser.add_argument("--data-home", metavar="PATH")
++    parser.add_argument("word")
++    return parser
++
++
++def _lookup_payload(entry: LexiconEntryInspection) -> dict[str, object]:
++    return {
++        "schema_version": 1,
++        "query": entry.query,
++        "language": entry.language,
++        "lexicon_id": entry.lexicon_id,
++        "matched_key": entry.matched_key,
++        "source_encoding": entry.source_encoding,
++        "kind": entry.kind,
++        "available_tags": list(entry.available_tags),
++        "requested_tag": entry.requested_tag,
++        "selected_tag": entry.selected_tag,
++        "selected_via": entry.selected_via,
++        "stored": [
++            {
++                "tag": item.tag,
++                "value": None if item.values is None else list(item.values),
++            }
++            for item in entry.stored
++        ],
++        "selected": list(entry.selected_values),
++    }
++
++
++def _print_lookup_entry(entry: LexiconEntryInspection) -> None:
++    print(f"word:            {entry.query}")
++    print(f"matched_key:     {entry.matched_key}")
++    print(f"language:        {entry.language}")
++    print(f"lexicon:         {entry.lexicon_id}")
++    print(f"encoding:        {entry.source_encoding}")
++    print(f"kind:            {entry.kind}")
++    print(f"available_tags:  {', '.join(entry.available_tags) or '-'}")
++    print(f"requested_tag:   {entry.requested_tag or '-'}")
++    print(f"selected_tag:    {entry.selected_tag or '-'}")
++    print(f"selected_via:    {entry.selected_via}")
++    print()
++    print("stored:")
++    for item in entry.stored:
++        if item.tag is None:
++            if item.values is None:
++                print("  - null")
++            elif not item.values:
++                print("  - []")
++            else:
++                for value in item.values:
++                    print(f"  - {value}")
++            continue
++        if item.values is None:
++            print(f"  {item.tag}: null")
++        elif not item.values:
++            print(f"  {item.tag}: []")
++        else:
++            print(f"  {item.tag}:")
++            for value in item.values:
++                print(f"    - {value}")
++    print()
++    print("selected:")
++    selected_item = next(
++        (item for item in entry.stored if item.tag == entry.selected_tag),
++        None,
++    )
++    if selected_item is not None and selected_item.values is None:
++        print("  null")
++    elif selected_item is not None and not selected_item.values:
++        print("  []")
++    elif entry.selected_values:
++        for value in entry.selected_values:
++            print(f"  - {value}")
++    else:
++        print("  -")
++
++
++def _lookup_main(argv: list[str]) -> int:
++    parser = _build_lookup_parser(prog="lexphon lookup")
++    args = parser.parse_args(argv)
++    entry = inspect_entry(
++        args.word,
++        language=args.language,
++        lexicon_id=args.lexicon,
++        tag=args.tag,
++        store=DataStore(args.data_home),
++    )
++    if entry is None:
++        print(f"lexphon: {args.word!r} was not found in {args.lexicon}", file=sys.stderr)
++        return 1
++    if args.json:
++        print(json.dumps(_lookup_payload(entry), ensure_ascii=False))
++    else:
++        _print_lookup_entry(entry)
++    return 0
++
++
++def _selected_lexicon_ids(language: str, lexicons: list[str] | None) -> tuple[str, ...]:
++    if lexicons is not None:
++        return tuple(lexicons)
++    return ProfileRegistry().resolve(language).default_lexicons
++
++
++def _preflight_opaque_display(
++    language: str,
++    lexicon_ids: tuple[str, ...],
++    store: DataStore,
++    fallback: str,
++) -> str | None:
++    layers = []
++    try:
++        profile = ProfileRegistry().resolve(language)
++        for identifier in lexicon_ids:
++            layers.append(open_installed_pronunciation_layer(store, profile.language, identifier))
++        opaque_layers = []
++        for layer in layers:
++            try:
++                ensure_normalizable_encoding(layer.encoding, layer.identifier)
++            except UnsupportedAlphabetError:
++                opaque_layers.append(layer)
++        if not opaque_layers:
++            return None
++        if fallback != "none":
++            raise LexphonError(
++                f"fallback {fallback!r} returns IPA and cannot be mixed with "
++                f"{opaque_layers[0].encoding} display output"
++            )
++        encodings = {layer.encoding.casefold() for layer in layers}
++        if len(encodings) != 1:
++            details = "\n".join(f"  {layer.identifier}: {layer.encoding}" for layer in layers)
++            raise LexphonError(
++                "cannot render mixed source encodings in display mode:\n"
++                f"{details}\n"
++                "Use one source encoding at a time, or select an IPA-compatible lexicon."
++            )
++        return opaque_layers[0].encoding
++    finally:
++        for layer in layers:
++            layer.lexicon.close()
++
++
++def _raw_token_payload(
++    token: RawPronunciationToken,
++    language: str,
++) -> dict[str, object]:
++    return {
++        "text": token.text,
++        "source": token.source,
++        "provider": None,
++        "requested_language": language,
++        "lexicon_id": token.lexicon_id,
++        "matched_key": token.matched_key,
++        "source_encoding": token.source_encoding,
++        "selector_tag": token.selector_tag,
++        "known": token.known,
++        "punctuation": token.punctuation,
++        "pronunciation": token.pronunciation,
++        "source_pronunciation": token.source_pronunciation,
++        "language_markers": [],
++        "variants": [
++            {
++                "pronunciation": variant.pronunciation,
++                "source_pronunciation": variant.source_pronunciation,
++                "language_markers": [],
++            }
++            for variant in token.variants
++        ],
++    }
++
++
++def _print_opaque_result(
++    result: RawPhonemizationResult,
++    *,
++    encoding: str,
++    unknown: str,
++    punctuation: str,
++    as_json: bool,
++) -> None:
++    if as_json:
++        payload = {
++            "schema_version": 2,
++            "text": result.text,
++            "language": result.language,
++            "output_encoding": encoding,
++            "normalized_to_ipa": False,
++            "phonemes": result.render(unknown=unknown, punctuation=punctuation),
++            "tokens": [_raw_token_payload(token, result.language) for token in result.tokens],
++        }
++        print(json.dumps(payload, ensure_ascii=False))
++    else:
++        print(result.render(unknown=unknown, punctuation=punctuation))
++
++
++def _phonemize_opaque(
++    args: argparse.Namespace,
++    text: str,
++    *,
++    store: DataStore,
++    lexicon_ids: tuple[str, ...],
++    encoding: str,
++) -> int:
++    print(
++        f"lexphon: displaying stored {encoding} pronunciations unchanged",
++        file=sys.stderr,
++    )
++    with OpaqueDisplayResolver(
++        args.language,
++        lexicons=lexicon_ids,
++        store=store,
++    ) as resolver:
++        result = resolver.phonemize_tokens(text, tag=args.tag)
++        _print_opaque_result(
++            result,
++            encoding=encoding,
++            unknown=args.unknown,
++            punctuation=args.punctuation,
++            as_json=args.json,
++        )
++    return 0
++
++
+ def _build_phonemize_parser(*, prog: str) -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(
+         prog=prog,
+-        description="Phonemize text with explicitly installed lexicons and return IPA.",
++        description=(
++            "Phonemize text with installed lexicons; normalize generic encodings to IPA. "
++            "An explicitly selected opaque encoding is displayed unchanged for diagnostics."
++        ),
+     )
+     parser.add_argument("--version", action="version", version=__version__)
+     parser.add_argument(
+@@ -270,10 +535,26 @@ def _phonemize_main(argv: list[str], *, prog: str = "lexphon") -> int:
+     text = " ".join(args.text) if args.text else sys.stdin.read().strip()
+     if not text:
+         parser.error("text argument or stdin is required")
++    store = DataStore(args.data_home)
++    lexicon_ids = _selected_lexicon_ids(args.language, args.lexicons)
++    opaque_encoding = _preflight_opaque_display(
++        args.language,
++        lexicon_ids,
++        store,
++        args.fallback,
++    )
++    if opaque_encoding is not None:
++        return _phonemize_opaque(
++            args,
++            text,
++            store=store,
++            lexicon_ids=lexicon_ids,
++            encoding=opaque_encoding,
++        )
+     with Phonemizer(
+         args.language,
+         lexicons=args.lexicons,
+-        store=DataStore(args.data_home),
++        store=store,
+         fallback=None if args.fallback == "none" else args.fallback,
+     ) as engine:
+         result = engine.phonemize_tokens(text, tag=args.tag)
+@@ -284,6 +565,8 @@ def _phonemize_main(argv: list[str], *, prog: str = "lexphon") -> int:
+                         "schema_version": 2,
+                         "text": result.text,
+                         "language": result.language,
++                        "output_encoding": "ipa",
++                        "normalized_to_ipa": True,
+                         "phonemes": result.render(
+                             unknown=args.unknown, punctuation=args.punctuation
+                         ),
+@@ -346,6 +629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
+             _build_root_parser().parse_args(args)
+         if args[0] == "data":
+             return _data_main(args[1:])
++        if args[0] == "lookup":
++            return _lookup_main(args[1:])
+         if args[0] == "phonemize":
+             return _phonemize_main(args[1:], prog="lexphon phonemize")
+         if args[0] == "languages":
+diff --git a/lexphon/engine.py b/lexphon/engine.py
+index 1f9bbff..7a97e6d 100644
+--- a/lexphon/engine.py
++++ b/lexphon/engine.py
+@@ -1,21 +1,23 @@
+ from __future__ import annotations
+
+ from collections.abc import Sequence
+-from dataclasses import dataclass
+ from types import TracebackType
+-from typing import Any
+
+ import g2lex
+
+ from .alphabets import normalize_pronunciation
+ from .errors import (
+-    LexiconNotUsableError,
+     ProviderError,
+     ProviderExecutionError,
+     ProviderOutputError,
+     UnsupportedAlphabetError,
+ )
+-from .language import is_lexicon_language_compatible, normalize_language_tag
++from .language import normalize_language_tag
++from .layers import (
++    OpenedLexiconLayer,
++    ensure_normalizable_encoding,
++    open_installed_pronunciation_layer,
++)
+ from .models import PhonemizationResult, PronunciationToken, PronunciationVariant
+ from .profiles import LanguageProfile, ProfileRegistry
+ from .providers import BatchPronunciationProvider, PronunciationProvider, create_provider
+@@ -23,13 +25,6 @@ from .store import DataStore
+ from .tokenizer import tokenize
+
+
+-@dataclass(slots=True)
+-class _Layer:
+-    identifier: str
+-    encoding: str
+-    lexicon: Any
+-
+-
+ def _normalize_variants(
+     raw_variants: tuple[str, ...],
+     encoding: str,
+@@ -53,45 +48,21 @@ class Phonemizer:
+         self.profile: LanguageProfile = (profiles or ProfileRegistry()).resolve(language)
+         self.language = normalize_language_tag(self.profile.language)
+         identifiers = tuple(lexicons) if lexicons is not None else self.profile.default_lexicons
+-        self.layers: list[_Layer] = []
++        self.layers: list[OpenedLexiconLayer] = []
+         try:
+             for identifier in identifiers:
+-                metadata = self.store.metadata(identifier)
+-                kind = metadata.get("kind")
+-                if kind != "pronunciation":
+-                    raise LexiconNotUsableError(
+-                        f"lexicon {identifier!r} has kind {kind!r}; only pronunciation lexica can be layers"
+-                    )
+-                metadata_language = metadata.get("language")
+-                if not isinstance(metadata_language, str) or not is_lexicon_language_compatible(
+-                    self.language, metadata_language
+-                ):
+-                    raise LexiconNotUsableError(
+-                        f"lexicon {identifier!r} language {metadata.get('language')!r} is not compatible "
+-                        f"with profile {self.profile.language!r}"
+-                    )
+-                encoding = metadata.get("phoneme_encoding")
+-                if not isinstance(encoding, str) or encoding.casefold() == "none":
+-                    raise LexiconNotUsableError(
+-                        f"lexicon {identifier!r} has no pronunciation alphabet and cannot be a layer"
+-                    )
+-                if encoding.casefold().replace("-", "") not in {
+-                    "ipa",
+-                    "unicodeipa",
+-                    "arpabet",
+-                    "cmu",
+-                    "cmudict",
+-                }:
+-                    raise UnsupportedAlphabetError(
+-                        f"unsupported pronunciation encoding {encoding!r} for {identifier!r}"
+-                    )
+-                self.layers.append(
+-                    _Layer(
+-                        identifier=identifier,
+-                        encoding=encoding,
+-                        lexicon=g2lex.open(self.store.path(identifier)),
+-                    )
++                layer = open_installed_pronunciation_layer(
++                    self.store,
++                    self.language,
++                    identifier,
++                    opener=g2lex.open,
+                 )
++                try:
++                    ensure_normalizable_encoding(layer.encoding, identifier)
++                except Exception:
++                    layer.lexicon.close()
++                    raise
++                self.layers.append(layer)
+             self._provider_name: str | None = None
+             self.provider: PronunciationProvider | None = None
+             self._owns_provider = False
+@@ -184,7 +155,7 @@ class Phonemizer:
+         self,
+         *,
+         token: str,
+-        layer: _Layer,
++        layer: OpenedLexiconLayer,
+         matched_key: str,
+         value: g2lex.LexiconValue,
+         tag: str | None,
+diff --git a/lexphon/inspection.py b/lexphon/inspection.py
+new file mode 100644
+index 0000000..b8c2b49
+--- /dev/null
++++ b/lexphon/inspection.py
+@@ -0,0 +1,318 @@
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++from typing import Literal
++
++import g2lex
++
++from .errors import UnknownWordError
++from .layers import OpenedLexiconLayer, open_installed_pronunciation_layer
++from .profiles import LanguageProfile, ProfileRegistry
++from .store import DataStore
++from .tokenizer import tokenize
++
++StoredValueKind = Literal["scalar", "list", "tagged", "word_only"]
++SelectionMode = Literal["exact", "default", "untagged", "unresolved"]
++RawSource = Literal["lexicon", "unknown", "literal"]
++
++
++@dataclass(frozen=True, slots=True)
++class StoredSelectorValue:
++    tag: str | None
++    values: tuple[str, ...] | None
++
++
++@dataclass(frozen=True, slots=True)
++class StoredValueInspection:
++    kind: StoredValueKind
++    stored: tuple[StoredSelectorValue, ...]
++    selected_tag: str | None
++    selected_via: SelectionMode
++    selected_values: tuple[str, ...]
++
++    @property
++    def available_tags(self) -> tuple[str, ...]:
++        return tuple(item.tag for item in self.stored if item.tag is not None)
++
++
++@dataclass(frozen=True, slots=True)
++class LexiconEntryInspection:
++    query: str
++    language: str
++    lexicon_id: str
++    matched_key: str
++    source_encoding: str
++    kind: StoredValueKind
++    stored: tuple[StoredSelectorValue, ...]
++    requested_tag: str | None
++    selected_tag: str | None
++    selected_via: SelectionMode
++    selected_values: tuple[str, ...]
++
++    @property
++    def available_tags(self) -> tuple[str, ...]:
++        return tuple(item.tag for item in self.stored if item.tag is not None)
++
++
++@dataclass(frozen=True, slots=True)
++class RawPronunciationVariant:
++    pronunciation: str
++    source_pronunciation: str
++
++
++@dataclass(frozen=True, slots=True)
++class RawPronunciationToken:
++    text: str
++    source: RawSource
++    variants: tuple[RawPronunciationVariant, ...] = ()
++    lexicon_id: str | None = None
++    matched_key: str | None = None
++    source_encoding: str | None = None
++    selector_tag: str | None = None
++    punctuation: bool = False
++
++    @property
++    def pronunciation(self) -> str | None:
++        return self.variants[0].pronunciation if self.variants else None
++
++    @property
++    def source_pronunciation(self) -> str | None:
++        return self.variants[0].source_pronunciation if self.variants else None
++
++    @property
++    def known(self) -> bool:
++        return bool(self.variants)
++
++
++@dataclass(frozen=True, slots=True)
++class RawPhonemizationResult:
++    text: str
++    language: str
++    tokens: tuple[RawPronunciationToken, ...]
++
++    def render(self, *, unknown: str = "error", punctuation: str = "keep") -> str:
++        if unknown not in {"error", "keep", "skip"}:
++            raise ValueError("unknown must be error, keep, or skip")
++        if punctuation not in {"keep", "drop"}:
++            raise ValueError("punctuation must be keep or drop")
++        parts: list[str] = []
++        for token in self.tokens:
++            if token.punctuation:
++                if punctuation == "keep" and parts:
++                    parts[-1] = parts[-1] + token.text
++                elif punctuation == "keep":
++                    parts.append(token.text)
++                continue
++            if token.pronunciation is not None:
++                parts.append(token.pronunciation)
++                continue
++            if unknown == "error":
++                raise UnknownWordError(f"no pronunciation for {token.text!r}")
++            if unknown == "keep":
++                parts.append(token.text)
++        return " ".join(parts)
++
++
++def _selector_values(value: object) -> tuple[str, ...] | None:
++    if value is None:
++        return None
++    if isinstance(value, str):
++        return (value,)
++    assert isinstance(value, tuple)
++    return value
++
++
++def inspect_value(
++    value: object,
++    *,
++    tag: str | None,
++    default_tag: str = "DEFAULT",
++) -> StoredValueInspection:
++    if value is g2lex.WORD_ONLY:
++        return StoredValueInspection("word_only", (), None, "unresolved", ())
++
++    if isinstance(value, str):
++        values = (value,)
++        return StoredValueInspection(
++            "scalar", (StoredSelectorValue(None, values),), None, "untagged", values
++        )
++
++    if isinstance(value, tuple):
++        return StoredValueInspection(
++            "list", (StoredSelectorValue(None, value),), None, "untagged", value
++        )
++
++    if not isinstance(value, g2lex.TaggedValue):
++        raise TypeError(f"unsupported G2Lex value: {type(value)!r}")
++
++    stored = tuple(
++        StoredSelectorValue(selector_tag, _selector_values(selector_value))
++        for selector_tag, selector_value in value.items
++    )
++    selected_tag: str | None = None
++    selected_via: SelectionMode = "unresolved"
++    selected_values: tuple[str, ...] = ()
++    selected_source: object | None = None
++    if tag is not None:
++        for selector_tag, selector_value in value.items:
++            if selector_tag == tag:
++                selected_tag = selector_tag
++                selected_via = "exact"
++                selected_source = selector_value
++                break
++    if selected_via == "unresolved":
++        for selector_tag, selector_value in value.items:
++            if selector_tag == default_tag:
++                selected_tag = selector_tag
++                selected_via = "default"
++                selected_source = selector_value
++                break
++    if selected_via != "unresolved":
++        selected_values = _selector_values(selected_source) or ()
++    return StoredValueInspection("tagged", stored, selected_tag, selected_via, selected_values)
++
++
++def _inspection_for_layer(
++    query: str,
++    language: str,
++    lexicon_id: str,
++    layer: OpenedLexiconLayer,
++    value: object,
++    *,
++    tag: str | None,
++) -> LexiconEntryInspection:
++    inspected = inspect_value(value, tag=tag)
++    return LexiconEntryInspection(
++        query=query,
++        language=language,
++        lexicon_id=lexicon_id,
++        matched_key="",
++        source_encoding=layer.encoding,
++        kind=inspected.kind,
++        stored=inspected.stored,
++        requested_tag=tag,
++        selected_tag=inspected.selected_tag,
++        selected_via=inspected.selected_via,
++        selected_values=inspected.selected_values,
++    )
++
++
++def inspect_entry(
++    word: str,
++    *,
++    language: str,
++    lexicon_id: str,
++    tag: str | None = None,
++    store: DataStore | None = None,
++    profiles: ProfileRegistry | None = None,
++) -> LexiconEntryInspection | None:
++    store = store if store is not None else DataStore()
++    profile = (profiles or ProfileRegistry()).resolve(language)
++    layer = open_installed_pronunciation_layer(store, profile.language, lexicon_id)
++    try:
++        for candidate in profile.candidates(word):
++            value = layer.lexicon.get(candidate, None)
++            if value is None:
++                continue
++            result = _inspection_for_layer(
++                word,
++                profile.language,
++                lexicon_id,
++                layer,
++                value,
++                tag=tag,
++            )
++            return LexiconEntryInspection(
++                query=result.query,
++                language=result.language,
++                lexicon_id=result.lexicon_id,
++                matched_key=candidate,
++                source_encoding=result.source_encoding,
++                kind=result.kind,
++                stored=result.stored,
++                requested_tag=result.requested_tag,
++                selected_tag=result.selected_tag,
++                selected_via=result.selected_via,
++                selected_values=result.selected_values,
++            )
++    finally:
++        layer.lexicon.close()
++    return None
++
++
++class OpaqueDisplayResolver:
++    def __init__(
++        self,
++        language: str,
++        *,
++        lexicons: Sequence[str],
++        store: DataStore | None = None,
++        profiles: ProfileRegistry | None = None,
++    ) -> None:
++        self.store = store if store is not None else DataStore()
++        self.profile: LanguageProfile = (profiles or ProfileRegistry()).resolve(language)
++        self.language = self.profile.language
++        self.layers: list[OpenedLexiconLayer] = []
++        try:
++            for identifier in lexicons:
++                self.layers.append(
++                    open_installed_pronunciation_layer(self.store, self.language, identifier)
++                )
++        except Exception:
++            self.close()
++            raise
++        self._closed = False
++
++    def _ensure_open(self) -> None:
++        if self._closed:
++            raise ValueError("opaque display resolver is closed")
++
++    def lookup(self, token: str, *, tag: str | None = None) -> RawPronunciationToken | None:
++        self._ensure_open()
++        for layer in self.layers:
++            for candidate in self.profile.candidates(token):
++                value = layer.lexicon.get(candidate, None)
++                if value is None:
++                    continue
++                inspected = inspect_value(value, tag=tag)
++                if not inspected.selected_values:
++                    continue
++                variants = tuple(
++                    RawPronunciationVariant(value, value) for value in inspected.selected_values
++                )
++                return RawPronunciationToken(
++                    text=token,
++                    source="lexicon",
++                    variants=variants,
++                    lexicon_id=layer.identifier,
++                    matched_key=candidate,
++                    source_encoding=layer.encoding,
++                    selector_tag=tag,
++                )
++        return None
++
++    def phonemize_tokens(self, text: str, *, tag: str | None = None) -> RawPhonemizationResult:
++        self._ensure_open()
++        tokenized = tokenize(text)
++        tokens: list[RawPronunciationToken] = []
++        for token, punctuation in tokenized:
++            if punctuation:
++                tokens.append(RawPronunciationToken(text=token, source="literal", punctuation=True))
++                continue
++            result = self.lookup(token, tag=tag)
++            tokens.append(result or RawPronunciationToken(text=token, source="unknown"))
++        return RawPhonemizationResult(text=text, language=self.language, tokens=tuple(tokens))
++
++    def close(self) -> None:
++        if getattr(self, "_closed", False):
++            return
++        self._closed = True
++        for layer in self.layers:
++            layer.lexicon.close()
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args: object) -> None:
++        self.close()
+diff --git a/lexphon/layers.py b/lexphon/layers.py
+new file mode 100644
+index 0000000..5c45b6d
+--- /dev/null
++++ b/lexphon/layers.py
+@@ -0,0 +1,65 @@
++from __future__ import annotations
++
++from collections.abc import Callable
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++import g2lex
++
++from .errors import LexiconNotUsableError, UnsupportedAlphabetError
++from .language import is_lexicon_language_compatible
++from .store import DataStore
++
++_NORMALIZABLE_ENCODINGS = frozenset({"ipa", "unicodeipa", "arpabet", "cmu", "cmudict"})
++
++
++@dataclass(slots=True)
++class OpenedLexiconLayer:
++    identifier: str
++    encoding: str
++    lexicon: Any
++
++
++def open_installed_pronunciation_layer(
++    store: DataStore,
++    language: str,
++    identifier: str,
++    *,
++    opener: Callable[[Path], Any] | None = None,
++) -> OpenedLexiconLayer:
++    metadata = store.metadata(identifier)
++    kind = metadata.get("kind")
++    if kind != "pronunciation":
++        raise LexiconNotUsableError(
++            f"lexicon {identifier!r} has kind {kind!r}; only pronunciation lexica can be layers"
++        )
++
++    metadata_language = metadata.get("language")
++    if not isinstance(metadata_language, str) or not is_lexicon_language_compatible(
++        language, metadata_language
++    ):
++        raise LexiconNotUsableError(
++            f"lexicon {identifier!r} language {metadata.get('language')!r} is not compatible"
++            f" with profile language {language!r}"
++        )
++
++    encoding = metadata.get("phoneme_encoding")
++    if not isinstance(encoding, str) or encoding.casefold() == "none":
++        raise LexiconNotUsableError(
++            f"lexicon {identifier!r} has no pronunciation alphabet and cannot be a layer"
++        )
++
++    open_asset = opener or g2lex.open
++    return OpenedLexiconLayer(
++        identifier=identifier,
++        encoding=encoding,
++        lexicon=open_asset(store.path(identifier)),
++    )
++
++
++def ensure_normalizable_encoding(encoding: str, identifier: str) -> None:
++    if encoding.casefold().replace("-", "") not in _NORMALIZABLE_ENCODINGS:
++        raise UnsupportedAlphabetError(
++            f"unsupported pronunciation encoding {encoding!r} for {identifier!r}"
++        )
+diff --git a/tests/test_mvp.py b/tests/test_mvp.py
+index 696b8b8..39ba9fc 100644
+--- a/tests/test_mvp.py
++++ b/tests/test_mvp.py
+@@ -11,6 +11,7 @@ import pytest
+ from lexphon import DataStore, LexiconNotInstalledError, Phonemizer, __version__
+ from lexphon.alphabets import arpabet_to_ipa
+ from lexphon.catalog import load_catalog
++from lexphon.inspection import inspect_entry
+
+
+ def _sha(path: Path) -> str:
+@@ -80,10 +81,38 @@ def _fixture_catalog(tmp_path: Path) -> Path:
+     en_manifest = release / "en.manifest.json"
+     _write_json(en_manifest, {"id": "en-us:demo-cmu", "asset_sha256": _sha(en_asset)})
+
++    inspection_source = tmp_path / "inspection.jsonl"
++    inspection_source.write_text(
++        '{"word":"read","kind":"tagged","items":[["DEFAULT","rɛd"],["VERB",["riːd","rɛd"]],["NOUN",null]]}\n'
++        '{"word":"empty","kind":"list","value":[]}\n'
++        '{"word":"wordonly","kind":"word"}\n',
++        encoding="utf-8",
++    )
++    inspection_asset = release / "inspection.g2lex"
++    g2lex.pack_file(
++        inspection_source,
++        inspection_asset,
++        input_format="jsonl",
++        source_id="test-inspection",
++        metadata={"pronunciation_alphabet": "ipa"},
++    )
++    inspection_manifest = release / "inspection.manifest.json"
++    _write_json(
++        inspection_manifest,
++        {"id": "en-us:demo-inspection", "asset_sha256": _sha(inspection_asset)},
++    )
+     artifacts = []
+     for identifier, language, name, encoding, asset, manifest in [
+         ("de-de:demo", "de-DE", "demo", "ipa", de_asset, de_manifest),
+         ("en-us:demo-cmu", "en-US", "demo-cmu", "arpabet", en_asset, en_manifest),
++        (
++            "en-us:demo-inspection",
++            "en-US",
++            "demo-inspection",
++            "ipa",
++            inspection_asset,
++            inspection_manifest,
++        ),
+     ]:
+         artifacts.append(
+             {
+@@ -256,3 +285,71 @@ def test_missing_default_lexicon_does_not_trigger_download(tmp_path: Path) -> No
+     store = DataStore(tmp_path / "store")
+     with pytest.raises(LexiconNotInstalledError):
+         Phonemizer("de-DE", store=store)
++
++
++def test_inspection_preserves_tagged_storage_and_profile_candidates(tmp_path: Path) -> None:
++    catalog = load_catalog(str(_fixture_catalog(tmp_path)))
++    store = DataStore(tmp_path / "store")
++    store.install(catalog.artifact("en-us:demo-inspection"))
++
++    default = inspect_entry(
++        "Read",
++        language="en-US",
++        lexicon_id="en-us:demo-inspection",
++        store=store,
++    )
++    assert default is not None
++    assert default.matched_key == "read"
++    assert default.kind == "tagged"
++    assert default.available_tags == ("DEFAULT", "VERB", "NOUN")
++    assert [item.tag for item in default.stored] == ["DEFAULT", "VERB", "NOUN"]
++    assert default.selected_tag == "DEFAULT"
++    assert default.selected_via == "default"
++    assert default.selected_values == ("rɛd",)
++    assert default.stored[2].values is None
++
++    exact = inspect_entry(
++        "read",
++        language="en-US",
++        lexicon_id="en-us:demo-inspection",
++        tag="VERB",
++        store=store,
++    )
++    assert exact is not None
++    assert exact.selected_tag == "VERB"
++    assert exact.selected_via == "exact"
++    assert exact.selected_values == ("riːd", "rɛd")
++
++    fallback = inspect_entry(
++        "read",
++        language="en-US",
++        lexicon_id="en-us:demo-inspection",
++        tag="MISSING",
++        store=store,
++    )
++    assert fallback is not None
++    assert fallback.selected_tag == "DEFAULT"
++    assert fallback.selected_via == "default"
++
++    empty = inspect_entry(
++        "empty",
++        language="en-US",
++        lexicon_id="en-us:demo-inspection",
++        store=store,
++    )
++    assert empty is not None
++    assert empty.kind == "list"
++    assert empty.stored == (empty.stored[0],)
++    assert empty.stored[0].values == ()
++    assert empty.selected_values == ()
++
++    word_only = inspect_entry(
++        "wordonly",
++        language="en-US",
++        lexicon_id="en-us:demo-inspection",
++        store=store,
++    )
++    assert word_only is not None
++    assert word_only.kind == "word_only"
++    assert word_only.stored == ()
++    assert word_only.selected_values == ()
+diff --git a/tests/test_production.py b/tests/test_production.py
+index 53ce9a7..eb9b68b 100644
+--- a/tests/test_production.py
++++ b/tests/test_production.py
+@@ -940,3 +940,139 @@ def test_explicit_phonemize_form_is_supported_and_legacy_form_is_rejected(
+         main(["-v", "en-US", "hello"])
+     with pytest.raises(SystemExit):
+         main(["voices"])
++
++
++def test_cli_lookup_inspects_opaque_entry(
++    release: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    catalog = load_catalog(str(release))
++    store = DataStore(tmp_path / "store")
++    store.install(catalog.artifact("en-us:gold"))
++
++    assert (
++        main(
++            [
++                "lookup",
++                "--language",
++                "en-US",
++                "--lexicon",
++                "en-us:gold",
++                "--data-home",
++                str(store.root),
++                "hello",
++            ]
++        )
++        == 0
++    )
++    output = capsys.readouterr().out
++    assert "encoding:        kokoro-v1" in output
++    assert "kind:            scalar" in output
++    assert "  - KOKORO_HELLO" in output
++
++    assert (
++        main(
++            [
++                "lookup",
++                "--language",
++                "en-US",
++                "--lexicon",
++                "en-us:gold",
++                "--data-home",
++                str(store.root),
++                "--json",
++                "hello",
++            ]
++        )
++        == 0
++    )
++    payload = json.loads(capsys.readouterr().out)
++    assert payload["source_encoding"] == "kokoro-v1"
++    assert payload["available_tags"] == []
++    assert payload["stored"] == [{"tag": None, "value": ["KOKORO_HELLO"]}]
++    assert payload["selected"] == ["KOKORO_HELLO"]
++
++
++def test_cli_opaque_display_preserves_raw_output_and_rejects_mixing(
++    release: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    catalog = load_catalog(str(release))
++    store = DataStore(tmp_path / "store")
++    store.install(catalog.artifact("en-us:gold"))
++    store.install(catalog.artifact("en-us:lexhint"))
++
++    assert (
++        main(
++            [
++                "phonemize",
++                "--language",
++                "en-US",
++                "--data-home",
++                str(store.root),
++                "--lexicon",
++                "en-us:gold",
++                "hello",
++            ]
++        )
++        == 0
++    )
++    captured = capsys.readouterr()
++    assert captured.out == "KOKORO_HELLO\n"
++    assert "displaying stored kokoro-v1 pronunciations unchanged" in captured.err
++
++    assert (
++        main(
++            [
++                "phonemize",
++                "--language",
++                "en-US",
++                "--data-home",
++                str(store.root),
++                "--lexicon",
++                "en-us:gold",
++                "--unknown",
++                "keep",
++                "hello missing!",
++            ]
++        )
++        == 0
++    )
++    captured = capsys.readouterr()
++    assert captured.out == "KOKORO_HELLO missing!\n"
++
++    assert (
++        main(
++            [
++                "phonemize",
++                "--language",
++                "en-US",
++                "--data-home",
++                str(store.root),
++                "--lexicon",
++                "en-us:gold",
++                "--lexicon",
++                "en-us:lexhint",
++                "hello",
++            ]
++        )
++        == 2
++    )
++    assert "cannot render mixed source encodings" in capsys.readouterr().err
++
++    assert (
++        main(
++            [
++                "phonemize",
++                "--language",
++                "en-US",
++                "--data-home",
++                str(store.root),
++                "--lexicon",
++                "en-us:gold",
++                "--fallback",
++                "espeak",
++                "hello",
++            ]
++        )
++        == 2
++    )
++    assert "fallback 'espeak' returns IPA" in capsys.readouterr().err
